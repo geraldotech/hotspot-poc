@@ -1,0 +1,6 @@
+{
+  "name": "Hotspot POC",
+  "description": "Feasibility POC for per-client Wi-Fi hotspot admission control on Samsung Galaxy via Shizuku and native SoftAP APIs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

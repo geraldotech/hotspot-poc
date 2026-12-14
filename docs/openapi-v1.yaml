@@ -1,0 +1,1249 @@
+openapi: 3.0.3
+info:
+  title: Galaxy Hotspot Manager REST API v1
+  version: "0.10"
+  description: |
+    Local IPv4-only HTTP/1.1 REST API v1 and same-origin Control Center Web UI embedded in Galaxy Hotspot
+    Access Manager (v0.10) for controlling native Samsung One UI Pause Sharing, querying
+    per-client telemetry/usage, managing custom device aliases, configuring baseline policies
+    (with 0 = unlimited semantics), reading 30-day Room SQLite usage reports, and granting additive credits.
+
+    The server is disabled by default, supports `HOTSPOT_ONLY`, `LOCALHOST_ONLY`,
+    `ALL_IPV4_INTERFACES` (`0.0.0.0`, IPv6 disabled), and `CUSTOM_ADDRESS` bind modes,
+    serves `assets/web/index.html`, `styles.css`, and `app.js` on same origin, and supports:
+    1. **Option A — Explicit 6-Digit Browser Pairing** -> revocable `HttpOnly; SameSite=Strict` cookie + `X-CSRF-Token`.
+    2. **Option B — Administrator Master Password** (`POST /api/v1/auth/password`, PBKDF2-HMAC-SHA256 + brute-force lockout).
+    3. **Bearer Token Auth** (`Authorization: Bearer ghm_...`) backed by Android Keystore AES-256-GCM
+       for external automation scripts and cURL.
+
+    Cross-origin CORS is disabled by default with an optional explicit origin allowlist (wildcards forbidden).
+
+servers:
+  - url: http://{local_hotspot_ip}:{port}
+    description: Dynamically resolved hotspot, Tailscale, custom IPv4, or localhost endpoint
+    variables:
+      local_hotspot_ip:
+        default: 127.0.0.1
+      port:
+        default: "5050"
+
+security:
+  - BearerAuth: []
+  - BrowserCookieAuth: []
+    CsrfHeader: []
+
+paths:
+  /:
+    get:
+      summary: Serve bundled assets/web/index.html Control Center web UI (same-origin, zero credentials embedded)
+      operationId: getWebDashboard
+      security: []
+      responses:
+        "200":
+          description: Self-contained Control Center HTML shell (CSP script-src 'self')
+          content:
+            text/html; charset=utf-8:
+              schema:
+                type: string
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /styles.css:
+    get:
+      summary: Serve bundled Control Center stylesheet
+      security: []
+      responses:
+        "200":
+          description: Control Center CSS
+          content:
+            text/css; charset=utf-8:
+              schema:
+                type: string
+
+  /app.js:
+    get:
+      summary: Serve bundled Control Center JavaScript application
+      security: []
+      responses:
+        "200":
+          description: Control Center JS (uses relative /api/v1 same-origin endpoints)
+          content:
+            application/javascript; charset=utf-8:
+              schema:
+                type: string
+
+  /api/v1/auth/session:
+    get:
+      summary: Check current browser HttpOnly session cookie status and retrieve in-memory CSRF token if authenticated
+      operationId: getAuthSession
+      security: []
+      responses:
+        "200":
+          description: Current browser session authentication state
+
+  /api/v1/auth/pair/request:
+    post:
+      summary: Initiate explicit browser pairing request requiring 6-digit approval in Galaxy Hotspot Manager
+      operationId: requestBrowserPairing
+      security: []
+      responses:
+        "200":
+          description: Pending pairing created with 6-digit verification_code and single-use pair_secret
+        "403":
+          description: Cross-origin pairing request rejected
+
+  /api/v1/auth/pair/claim:
+    post:
+      summary: Poll and atomically claim approved pairing to receive HttpOnly SameSite=Strict session cookie and csrf_token
+      operationId: claimBrowserPairing
+      security: []
+      responses:
+        "200":
+          description: Pending status or Approved with Set-Cookie and csrf_token
+        "403":
+          description: Pairing denied or claim secret/IP mismatch
+        "404":
+          description: Pairing expired or unknown
+
+  /api/v1/auth/password:
+    post:
+      summary: Authenticate browser session using administrator-configured Master Password (Option B)
+      operationId: loginWithMasterPassword
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MasterPasswordLoginRequest"
+      responses:
+        "200":
+          description: Master password verified; sets HttpOnly SameSite=Strict session cookie and returns csrf_token
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: Invalid password (INVALID_PASSWORD)
+        "403":
+          description: Cross-origin auth rejected or master password not configured (MASTER_PASSWORD_NOT_CONFIGURED)
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/auth/logout:
+    post:
+      summary: Revoke current browser session and clear HttpOnly session cookie
+      operationId: logoutBrowserSession
+      responses:
+        "200":
+          description: Session revoked and cookie cleared
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Invalid or missing X-CSRF-Token or Origin mismatch
+
+  /api/v1/about:
+    get:
+      summary: Return application version metadata synchronized with Android BuildConfig and open-source notices
+      operationId: getAboutInfo
+      responses:
+        "200":
+          description: About metadata payload
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/status:
+    get:
+      summary: Get hotspot, Shizuku, native pause capability, and REST server status
+      operationId: getStatus
+      responses:
+        "200":
+          description: Current controller and server status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/clients:
+    get:
+      summary: List connected and known hotspot clients with 6-stage status and usage
+      operationId: listClients
+      responses:
+        "200":
+          description: Client list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientsListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/clients/{mac}:
+    get:
+      summary: Get single client status, 6-stage enforcement state, and latency metrics
+      operationId: getClient
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      responses:
+        "200":
+          description: Client record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SingleClientResponse"
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/clients/{mac}/usage:
+    get:
+      summary: Get monotonic per-client traffic consumption and remaining quota/time
+      operationId: getClientUsage
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      responses:
+        "200":
+          description: Per-client usage counters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientUsageResponse"
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/clients/{mac}/policy:
+    get:
+      summary: Read stored policy and additive bonus credits for a client
+      operationId: getClientPolicy
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      responses:
+        "200":
+          description: Policy and bonus credit breakdown
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClientPolicyResponse"
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+    put:
+      summary: Set or update baseline client quota/time policy (0 or null = unlimited) and enabled state
+      description: |
+        Updates baseline `policy_quota_mb`, `policy_time_minutes`, and `enabled` sharing state
+        without erasing `quota_baseline_bytes` or overwriting existing additive `bonus_credit_mb` / `bonus_credit_minutes`.
+        Reducing `quota_mb` below already-consumed tracked usage immediately triggers exhaustion and Pause Sharing.
+      operationId: putClientPolicy
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutPolicyRequest"
+      responses:
+        "200":
+          description: Policy updated and applied through shared backend
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "503":
+          $ref: "#/components/responses/NativeUnavailable"
+    delete:
+      summary: Clear client quota/time limits and bonus credits (revert to unlimited default)
+      operationId: deleteClientPolicy
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Policy cleared cleanly
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+
+  /api/v1/clients/{mac}/policy/reset:
+    post:
+      summary: Clear client quota/time limits and bonus credits (POST alias of DELETE /policy)
+      operationId: resetClientPolicy
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Policy cleared cleanly
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+
+  /api/v1/clients/{mac}/rename:
+    post:
+      summary: Set or clear local user-defined display name alias for a client MAC
+      operationId: renameClientPost
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RenameClientRequest"
+      responses:
+        "200":
+          description: Client alias updated without overwriting detected_name
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+    put:
+      summary: Set or clear local user-defined display name alias (PUT)
+      operationId: renameClientPut
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RenameClientRequest"
+      responses:
+        "200":
+          description: Client alias updated
+    patch:
+      summary: Set or clear local user-defined display name alias (PATCH)
+      operationId: renameClientPatch
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RenameClientRequest"
+      responses:
+        "200":
+          description: Client alias updated
+
+  /api/v1/clients/{mac}/reset-usage:
+    post:
+      summary: Reset tracked cycle usage baseline to current device byte counter without deleting 30-day reports
+      operationId: resetClientUsage
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Baseline reset and quota-exhausted pause cleared if applicable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+
+  /api/v1/clients/{mac}/pause:
+    post:
+      summary: Pause sharing for a client while keeping Wi-Fi association intact
+      operationId: pauseClient
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PauseResumeRequest"
+      responses:
+        "200":
+          description: Pause request processed and verified
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "409":
+          $ref: "#/components/responses/EnforcementFailed"
+        "503":
+          $ref: "#/components/responses/NativeUnavailable"
+
+  /api/v1/clients/{mac}/resume:
+    post:
+      summary: Resume sharing for a client without Wi-Fi reconnection
+      operationId: resumeClient
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PauseResumeRequest"
+      responses:
+        "200":
+          description: Resume request processed and verified
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "409":
+          $ref: "#/components/responses/EnforcementFailed"
+        "503":
+          $ref: "#/components/responses/NativeUnavailable"
+
+  /api/v1/clients/{mac}/credits:
+    post:
+      summary: Grant additive data/time credits and automatically resume if paused/expired
+      operationId: grantClientCredits
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GrantCreditsRequest"
+      responses:
+        "200":
+          description: Credits stacked additively and sharing updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ClientNotFound"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /api/v1/events:
+    get:
+      summary: Retrieve recent sanitized structured diagnostic events
+      operationId: listEvents
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Event log entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EventsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/reports/summary:
+    get:
+      summary: Retrieve 30-day summary usage report split by Cellular vs Wi-Fi Sharing upstream
+      operationId: getUsageSummaryReport
+      parameters:
+        - name: days
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 30
+            default: 30
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Aggregated fleet daily usage and per-client totals
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/reports/clients/{mac}:
+    get:
+      summary: Retrieve 30-day per-client daily usage series and lifecycle events
+      operationId: getClientUsageReport
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - name: days
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 30
+            default: 30
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Client 30-day usage breakdown and lifecycle events
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/reports/clients/{mac}/export:
+    get:
+      summary: Export per-client 30-day usage report as downloadable CSV (formula-safe) or JSON
+      operationId: exportClientUsageReport
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [csv, json]
+        - name: days
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 30
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Downloadable CSV or JSON usage report
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Keystore AES-256-GCM protected `ghm_*` token generated on-device.
+
+  parameters:
+    ClientMac:
+      name: mac
+      in: path
+      required: true
+      description: Client MAC address (`aa:bb:cc:dd:ee:ff` or single-pass URL-encoded `aa%3Abb%3Acc%3Add%3Aee%3Aff`)
+      schema:
+        type: string
+        pattern: "^([0-9a-fA-F]{2}(:|%3[aA])){5}[0-9a-fA-F]{2}$"
+      example: aa:bb:cc:dd:ee:01
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 96
+
+  responses:
+    BadRequest:
+      description: Invalid request syntax, malformed JSON, or invalid parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    InvalidMac:
+      description: Malformed MAC address
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Unauthorized:
+      description: Missing, invalid, or revoked Bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: Privileged permission denied on execution UID
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    ClientNotFound:
+      description: Client MAC not found in known or connected registry
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Conflict:
+      description: Enforcement check failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/MutationResponse"
+    EnforcementFailed:
+      description: Client disconnected or platform reported incompatible state
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/MutationResponse"
+    UnprocessableEntity:
+      description: Numeric or boolean field out of valid bounds
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    RateLimited:
+      description: Client IP exceeded 60 requests per 60 seconds
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    NativeUnavailable:
+      description: Shizuku UserService unbound or native Samsung Pause Sharing API unavailable
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/MutationResponse"
+
+  schemas:
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    ErrorEnvelope:
+      type: object
+      required: [ok, request_id, timestamp_ms, error]
+      properties:
+        ok:
+          type: boolean
+          enum: [false]
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+
+    LatencyMetrics:
+      type: object
+      properties:
+        api_call:
+          type: integer
+          format: int64
+          nullable: true
+        native_pause_observed:
+          type: integer
+          format: int64
+          nullable: true
+        quota_to_api:
+          type: integer
+          format: int64
+          nullable: true
+        api_to_traffic_stall:
+          type: integer
+          format: int64
+          nullable: true
+
+    ClientSummary:
+      type: object
+      properties:
+        mac:
+          type: string
+        device_name:
+          type: string
+        custom_name:
+          type: string
+          nullable: true
+        detected_name:
+          type: string
+          nullable: true
+        ip_address:
+          type: string
+          nullable: true
+        wifi_associated:
+          type: boolean
+        discovery_source:
+          type: string
+        desired_state:
+          type: string
+          enum: [ACTIVE, PAUSED]
+        operational_status:
+          type: string
+          enum: [active, paused, applying_pause, applying_resume, failed, unknown]
+        operational_label:
+          type: string
+        policy_version:
+          type: integer
+          format: int64
+        native_api_call_status:
+          type: string
+          enum: [NOT_REQUESTED, CALL_SUCCEEDED, CALL_FAILED, PERMISSION_DENIED, UNAVAILABLE]
+        observed_native_state:
+          type: string
+        connectivity_verified:
+          type: string
+        enforcement_status:
+          type: string
+          enum: [NOT_REQUESTED, VERIFIED_PAUSED, VERIFIED_ACTIVE, APPLIED_UNVERIFIED, NOT_ENFORCED, FAILED, UNSUPPORTED]
+        consumed_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        quota_baseline_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        raw_total_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        desired_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        policy_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        bonus_credit_mb:
+          type: integer
+          format: int64
+        effective_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        effective_time_minutes:
+          type: integer
+          nullable: true
+        remaining_quota_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_time_seconds:
+          type: integer
+          format: int64
+          nullable: true
+        is_expired:
+          type: boolean
+        latency_ms:
+          $ref: "#/components/schemas/LatencyMetrics"
+        telemetry_source:
+          type: string
+        last_seen_at_ms:
+          type: integer
+          format: int64
+
+    StatusResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        app_version:
+          type: string
+        hotspot_state:
+          type: string
+        upstream_mode:
+          type: string
+        hotspot_interface:
+          type: string
+          nullable: true
+        hotspot_interface_ip:
+          type: string
+          nullable: true
+        shizuku:
+          type: object
+        native_pause_capability:
+          type: object
+        clients_summary:
+          type: object
+        rest_server:
+          type: object
+          properties:
+            status:
+              type: string
+            port:
+              type: integer
+            bound_port:
+              type: integer
+              nullable: true
+            bind_mode:
+              type: string
+              enum: [HOTSPOT_ONLY, LOCALHOST_ONLY, ALL_IPV4_INTERFACES, CUSTOM_ADDRESS]
+            custom_bind_ip:
+              type: string
+              nullable: true
+            bound_interface:
+              type: string
+              nullable: true
+            bound_ip:
+              type: string
+              nullable: true
+            ipv6_disabled:
+              type: boolean
+            restart_required:
+              type: boolean
+            active_listeners:
+              type: array
+              items:
+                type: string
+            reachable_url:
+              type: string
+              nullable: true
+            dashboard_url:
+              type: string
+              nullable: true
+            access_urls:
+              type: object
+              properties:
+                localhost:
+                  type: string
+                  nullable: true
+                hotspot:
+                  type: string
+                  nullable: true
+                tailscale:
+                  type: string
+                  nullable: true
+            tailscale_interface:
+              type: string
+              nullable: true
+            tailscale_ip:
+              type: string
+              nullable: true
+            tailscale_active_without_kernel_ip:
+              type: boolean
+            tailscale_status_note:
+              type: string
+            dashboard_bundled:
+              type: boolean
+            cors_enabled:
+              type: boolean
+            browser_sessions_count:
+              type: integer
+            pending_pairings_count:
+              type: integer
+            uptime_ms:
+              type: integer
+              format: int64
+
+    ClientsListResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        count:
+          type: integer
+        connected_count:
+          type: integer
+        clients:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClientSummary"
+
+    SingleClientResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        client:
+          $ref: "#/components/schemas/ClientSummary"
+
+    ClientUsageResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        mac:
+          type: string
+        device_name:
+          type: string
+        counter_available:
+          type: boolean
+        telemetry_source:
+          type: string
+        consumed_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        raw_tx_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        raw_rx_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        raw_total_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        quota_baseline_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        accumulated_before_reset_bytes:
+          type: integer
+          format: int64
+        counter_reset_count:
+          type: integer
+        policy_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        bonus_credit_mb:
+          type: integer
+          format: int64
+        effective_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_quota_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_time_seconds:
+          type: integer
+          format: int64
+          nullable: true
+
+    ClientPolicyResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        mac:
+          type: string
+        policy_version:
+          type: integer
+          format: int64
+        desired_state:
+          type: string
+          enum: [ACTIVE, PAUSED]
+        enabled:
+          type: boolean
+        desired_reason:
+          type: string
+        policy_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        policy_time_minutes:
+          type: integer
+          nullable: true
+        bonus_credit_mb:
+          type: integer
+          format: int64
+        bonus_credit_minutes:
+          type: integer
+        effective_quota_mb:
+          type: integer
+          format: int64
+          nullable: true
+        effective_time_minutes:
+          type: integer
+          nullable: true
+        expires_at_ms:
+          type: integer
+          format: int64
+          nullable: true
+        remaining_time_seconds:
+          type: integer
+          format: int64
+          nullable: true
+        is_expired:
+          type: boolean
+        expired_reason:
+          type: string
+          nullable: true
+        credit_renewal_count:
+          type: integer
+        updated_at_ms:
+          type: integer
+          format: int64
+
+    MasterPasswordLoginRequest:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+          minLength: 1
+        browser_label:
+          type: string
+          maxLength: 48
+
+    RenameClientRequest:
+      type: object
+      required: [custom_name]
+      properties:
+        custom_name:
+          type: string
+          maxLength: 64
+          description: Custom alias; empty string clears alias and reverts to detected_name
+
+    PutPolicyRequest:
+      type: object
+      properties:
+        quota_mb:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1048576
+          nullable: true
+          description: "0 or null = unlimited data quota"
+        time_minutes:
+          type: integer
+          minimum: 0
+          maximum: 525600
+          nullable: true
+          description: "0 or null = unlimited time limit"
+        enabled:
+          type: boolean
+          default: true
+        operation_id:
+          type: string
+          maxLength: 96
+
+    GrantCreditsRequest:
+      type: object
+      properties:
+        data_mb:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1048576
+          nullable: true
+        time_minutes:
+          type: integer
+          minimum: 1
+          maximum: 525600
+          nullable: true
+        operation_id:
+          type: string
+          maxLength: 96
+
+    PauseResumeRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 80
+        operation_id:
+          type: string
+          maxLength: 96
+
+    MutationResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        operation_id:
+          type: string
+        idempotency_replayed:
+          type: boolean
+        client_mac:
+          type: string
+        policy_version:
+          type: integer
+          format: int64
+        desired_state:
+          type: string
+          enum: [ACTIVE, PAUSED]
+        policy_saved:
+          type: string
+        invocation_result:
+          type: object
+          properties:
+            status:
+              type: string
+            method:
+              type: string
+              nullable: true
+            return_value:
+              type: string
+              nullable: true
+            error:
+              type: string
+              nullable: true
+        observed_native_state:
+          type: string
+        client_connectivity_verified:
+          type: string
+        enforcement_status:
+          type: string
+        latency_ms:
+          $ref: "#/components/schemas/LatencyMetrics"
+        error:
+          $ref: "#/components/schemas/ErrorDetail"
+        client:
+          $ref: "#/components/schemas/ClientSummary"
+
+    EventsResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        count:
+          type: integer
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              timestamp_ms:
+                type: integer
+                format: int64
+              category:
+                type: string
+              message:
+                type: string
