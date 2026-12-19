@@ -337,25 +337,77 @@ fun ReportsTabContent(
     } else if (activeHasData) {
       // KPI Breakdown Row
       item {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          ReportKpiCard(
-            title = "Total",
-            value = formatBytes(totalBytes),
-            modifier = Modifier.weight(1f).testTag("report_total_bytes"),
-          )
-          ReportKpiCard(
-            title = "Cellular",
-            value = formatBytes(cellBytes),
-            modifier = Modifier.weight(1f).testTag("report_cellular_bytes"),
-          )
-          ReportKpiCard(
-            title = "Wi-Fi Sharing",
-            value = formatBytes(wifiBytes),
-            modifier = Modifier.weight(1f).testTag("report_wifi_bytes"),
-          )
+        val telemetryStatus =
+          if (selectedClientMac != null) selectedClientReport?.telemetryStatus ?: "UNAVAILABLE"
+          else summaryReport?.telemetryStatus ?: "UNAVAILABLE"
+        val discontinuityCount =
+          if (selectedClientMac != null) selectedClientReport?.discontinuityCount ?: 0
+          else summaryReport?.discontinuityCount ?: 0
+        val unattributedBytes =
+          if (selectedClientMac != null) selectedClientReport?.unattributedBytes ?: 0L
+          else summaryReport?.unattributedBytes ?: 0L
+        val (telBg, telFg) =
+          when (telemetryStatus) {
+            "CONFIRMED" ->
+              MaterialTheme.colorScheme.secondaryContainer to
+                MaterialTheme.colorScheme.onSecondaryContainer
+            "PARTIAL" ->
+              MaterialTheme.colorScheme.tertiaryContainer to
+                MaterialTheme.colorScheme.onTertiaryContainer
+            else ->
+              MaterialTheme.colorScheme.errorContainer to
+                MaterialTheme.colorScheme.onErrorContainer
+          }
+
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            StatusPill(
+              text = "Telemetry: $telemetryStatus",
+              containerColor = telBg,
+              contentColor = telFg,
+              modifier = Modifier.testTag("report_telemetry_status"),
+            )
+            if (discontinuityCount > 0) {
+              StatusPill(
+                text = "Discontinuities: $discontinuityCount",
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.testTag("report_discontinuity_pill"),
+              )
+            }
+            if (unattributedBytes > 0L) {
+              StatusPill(
+                text = "Unattributed: ${formatBytes(unattributedBytes)}",
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("report_unattributed_pill"),
+              )
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            ReportKpiCard(
+              title = "Total",
+              value = formatBytes(totalBytes),
+              modifier = Modifier.weight(1f).testTag("report_total_bytes"),
+            )
+            ReportKpiCard(
+              title = "Cellular",
+              value = formatBytes(cellBytes),
+              modifier = Modifier.weight(1f).testTag("report_cellular_bytes"),
+            )
+            ReportKpiCard(
+              title = "Wi-Fi Sharing",
+              value = formatBytes(wifiBytes),
+              modifier = Modifier.weight(1f).testTag("report_wifi_bytes"),
+            )
+          }
         }
       }
 
@@ -422,6 +474,10 @@ fun ReportsTabContent(
                 text = "${selectedClientReport.deviceName} (${selectedClientReport.mac})",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
+              )
+              KeyValueRow(
+                "Telemetry Integrity",
+                "${selectedClientReport.telemetryStatus} · Discontinuities=${selectedClientReport.discontinuityCount} · Unattributed=${formatBytes(selectedClientReport.unattributedBytes)}",
               )
               Row(
                 modifier = Modifier.fillMaxWidth(),

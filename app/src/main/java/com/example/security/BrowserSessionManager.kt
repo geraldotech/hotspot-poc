@@ -33,9 +33,62 @@ private val Context.browserSessionDataStore: DataStore<Preferences> by preferenc
   name = "hotspot_browser_session_store"
 )
 
+interface SessionStorageCipher {
+  fun encrypt(plain: String): Pair<String, String>?
+  fun decrypt(encB64: String, ivB64: String): String?
+}
+
+class AndroidKeystoreSessionCipher : SessionStorageCipher {
+  private fun getOrCreateKeystoreSecretKey(): SecretKey? =
+    runCatching {
+      val ks = KeyStore.getInstance("AndroidKeyStore")
+      ks.load(null)
+      val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+      if (existing != null) return@runCatching existing
+      val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+      keyGen.init(
+        KeyGenParameterSpec.Builder(
+          KEY_ALIAS,
+          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+          .setKeySize(256)
+          .build(),
+      )
+      keyGen.generateKey()
+    }.getOrNull()
+
+  override fun encrypt(plain: String): Pair<String, String>? =
+    runCatching {
+      val key = getOrCreateKeystoreSecretKey() ?: return@runCatching null
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.ENCRYPT_MODE, key)
+      val cipherBytes = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+      val encB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+      val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+      encB64 to ivB64
+    }.getOrNull()
+
+  override fun decrypt(encB64: String, ivB64: String): String? =
+    runCatching {
+      val key = getOrCreateKeystoreSecretKey() ?: return@runCatching null
+      val cipherBytes = Base64.decode(encB64, Base64.NO_WRAP)
+      val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+      String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+    }.getOrNull()
+
+  companion object {
+    private const val KEY_ALIAS = "HotspotBrowserSessionAesKey"
+  }
+}
+
 data class BrowserSessionUiSnapshot(
   val pendingPairings: List<PendingBrowserPairing> = emptyList(),
   val activeSessions: List<ApprovedBrowserSession> = emptyList(),
+  val sessionPersistenceMode: String = BrowserSessionManager.MODE_KEYSTORE,
 )
 
 data class PairingRequestCreated(
@@ -74,20 +127,20 @@ data class VerifiedBrowserSession(
  * Manages explicit user-approved browser pairing and short-lived revocable browser sessions.
  *
  * Security design:
- * - Hotspot/LAN association NEVER grants automatic authorization. A new browser must submit a
- *   pairing request (`POST /api/v1/auth/pair/request`), display its 6-digit verification code, and
- *   be explicitly approved in the Android app before receiving a session cookie.
+ * - Hotspot/LAN association NEVER grants automatic authorization.
  * - `pairSecret` protects pairing completion so another LAN observer knowing only `pairId`
  *   cannot hijack an approved pairing before the originating browser claims it.
  * - Session cookies (`ghs_...`, 256-bit random) are verified via SHA-256 + `MessageDigest.isEqual`;
- *   only SHA-256 hashes and per-session CSRF tokens are persisted (encrypted via Android Keystore
- *   AES-256-GCM when available). Raw cookie secrets are never retained server-side after issuance.
+ *   only SHA-256 hashes and per-session CSRF tokens are persisted when encrypted by Android Keystore
+ *   AES-256-GCM. If Keystore is unavailable, persistence fails closed to process-memory only and
+ *   never writes plaintext/Base64 session secrets to disk.
  */
 class BrowserSessionManager(
   private val context: Context,
   private val sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS,
   private val pairingTtlMs: Long = DEFAULT_PAIRING_TTL_MS,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val storageCipher: SessionStorageCipher = AndroidKeystoreSessionCipher(),
 ) {
 
   private data class InternalPairing(
@@ -119,13 +172,20 @@ class BrowserSessionManager(
 
   private val keyEncryptedBlob = stringPreferencesKey("enc_sessions_b64")
   private val keyIvB64 = stringPreferencesKey("enc_sessions_iv_b64")
-  private val keyPlainFallbackB64 = stringPreferencesKey("fallback_sessions_b64")
+  private val keyLegacyPlainFallbackB64 = stringPreferencesKey("fallback_sessions_b64")
   private val keyKeystoreBacked = booleanPreferencesKey("sessions_keystore_backed")
 
   private val pairings = LinkedHashMap<String, InternalPairing>()
   private val sessions = LinkedHashMap<String, InternalSession>()
   private var loaded = false
   private var lastPersistLastSeenMs = 0L
+
+  @Volatile
+  var isKeystoreBacked: Boolean = false
+    private set
+
+  val sessionPersistenceMode: String
+    get() = if (isKeystoreBacked) MODE_KEYSTORE else MODE_IN_MEMORY_ONLY
 
   private val _uiSnapshot = MutableStateFlow(BrowserSessionUiSnapshot())
   val uiSnapshot: StateFlow<BrowserSessionUiSnapshot> = _uiSnapshot.asStateFlow()
@@ -411,9 +471,26 @@ class BrowserSessionManager(
   suspend fun resetForTests() = mutex.withLock {
     sessions.clear()
     pairings.clear()
-    loaded = true
+    loaded = false
     context.browserSessionDataStore.edit { it.clear() }
+    isKeystoreBacked = storageCipher.encrypt("[]") != null
     publishSnapshotLocked()
+  }
+
+  internal suspend fun inspectPersistedPreferenceEntriesForTest(): Map<String, String> {
+    val prefs = context.browserSessionDataStore.data.first()
+    return prefs.asMap().entries.associate { (k, v) -> k.name to v.toString() }
+  }
+
+  internal suspend fun seedLegacyFallbackForTest(rawLegacyBase64: String) = mutex.withLock {
+    sessions.clear()
+    pairings.clear()
+    loaded = false
+    context.browserSessionDataStore.edit { prefs ->
+      prefs.clear()
+      prefs[keyLegacyPlainFallbackB64] = rawLegacyBase64
+      prefs[keyKeystoreBacked] = false
+    }
   }
 
   private fun pruneExpiredLocked(persistIfChanged: Boolean, now: Long = clockMs()): Boolean {
@@ -458,6 +535,7 @@ class BrowserSessionManager(
               lastSeenAtMs = it.lastSeenAtMs,
             )
           },
+        sessionPersistenceMode = sessionPersistenceMode,
       )
     _uiSnapshot.value = snap
     return snap
@@ -469,15 +547,55 @@ class BrowserSessionManager(
     val prefs = context.browserSessionDataStore.data.first()
     val enc = prefs[keyEncryptedBlob]
     val iv = prefs[keyIvB64]
-    val fallback = prefs[keyPlainFallbackB64]
-    val jsonStr =
-      when {
-        enc != null && iv != null -> decryptWithKeystore(enc, iv)
-        fallback != null ->
-          runCatching { String(Base64.decode(fallback, Base64.NO_WRAP), Charsets.UTF_8) }.getOrNull()
-        else -> null
-      } ?: return
+    val legacyFallback = prefs[keyLegacyPlainFallbackB64]
 
+    if (enc != null && iv != null) {
+      val decrypted = storageCipher.decrypt(enc, iv)
+      if (decrypted != null) {
+        isKeystoreBacked = true
+        parseAndPopulateSessionsLocked(decrypted)
+        if (legacyFallback != null) {
+          context.browserSessionDataStore.edit { it.remove(keyLegacyPlainFallbackB64) }
+        }
+        return
+      } else {
+        // Encrypted blob unreadable/Keystore unavailable: wipe any legacy plaintext and fail closed
+        isKeystoreBacked = storageCipher.encrypt("[]") != null
+        context.browserSessionDataStore.edit { editPrefs ->
+          editPrefs.remove(keyEncryptedBlob)
+          editPrefs.remove(keyIvB64)
+          editPrefs.remove(keyLegacyPlainFallbackB64)
+          editPrefs[keyKeystoreBacked] = isKeystoreBacked
+        }
+        return
+      }
+    }
+
+    val cipherAvailable = storageCipher.encrypt("[]") != null
+    isKeystoreBacked = cipherAvailable
+
+    if (legacyFallback != null) {
+      if (cipherAvailable) {
+        val decodedLegacy =
+          runCatching { String(Base64.decode(legacyFallback, Base64.NO_WRAP), Charsets.UTF_8) }.getOrNull()
+        if (decodedLegacy != null) {
+          parseAndPopulateSessionsLocked(decodedLegacy)
+        }
+        persistSessionsLocked() // Re-encrypts valid sessions & removes fallback_sessions_b64
+      } else {
+        // Fail closed when Keystore unavailable: wipe legacy plaintext fallback from DataStore
+        context.browserSessionDataStore.edit { editPrefs ->
+          editPrefs.remove(keyLegacyPlainFallbackB64)
+          editPrefs.remove(keyEncryptedBlob)
+          editPrefs.remove(keyIvB64)
+          editPrefs[keyKeystoreBacked] = false
+        }
+      }
+      return
+    }
+  }
+
+  private fun parseAndPopulateSessionsLocked(jsonStr: String) {
     val arr = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return
     val now = clockMs()
     for (i in 0 until arr.length()) {
@@ -520,18 +638,17 @@ class BrowserSessionManager(
       )
     }
     val rawJson = arr.toString()
-    val encrypted = encryptWithKeystore(rawJson)
+    val encrypted = storageCipher.encrypt(rawJson)
+    isKeystoreBacked = encrypted != null
     context.browserSessionDataStore.edit { prefs ->
+      prefs.remove(keyLegacyPlainFallbackB64)
       if (encrypted != null) {
         prefs[keyEncryptedBlob] = encrypted.first
         prefs[keyIvB64] = encrypted.second
-        prefs.remove(keyPlainFallbackB64)
         prefs[keyKeystoreBacked] = true
       } else {
         prefs.remove(keyEncryptedBlob)
         prefs.remove(keyIvB64)
-        prefs[keyPlainFallbackB64] =
-          Base64.encodeToString(rawJson.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         prefs[keyKeystoreBacked] = false
       }
     }
@@ -552,47 +669,6 @@ class BrowserSessionManager(
   private fun sha256(input: String): ByteArray =
     MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
 
-  private fun getOrCreateKeystoreSecretKey(): SecretKey? =
-    runCatching {
-      val ks = KeyStore.getInstance("AndroidKeyStore")
-      ks.load(null)
-      val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-      if (existing != null) return@runCatching existing
-      val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-      keyGen.init(
-        KeyGenParameterSpec.Builder(
-          KEY_ALIAS,
-          KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-          .setKeySize(256)
-          .build(),
-      )
-      keyGen.generateKey()
-    }.getOrNull()
-
-  private fun encryptWithKeystore(plain: String): Pair<String, String>? =
-    runCatching {
-      val key = getOrCreateKeystoreSecretKey() ?: return@runCatching null
-      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-      cipher.init(Cipher.ENCRYPT_MODE, key)
-      val cipherBytes = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-      val encB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-      val ivB64 = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
-      encB64 to ivB64
-    }.getOrNull()
-
-  private fun decryptWithKeystore(encB64: String, ivB64: String): String? =
-    runCatching {
-      val key = getOrCreateKeystoreSecretKey() ?: return@runCatching null
-      val cipherBytes = Base64.decode(encB64, Base64.NO_WRAP)
-      val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-      cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
-      String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-    }.getOrNull()
-
   companion object {
     const val SESSION_COOKIE_NAME = "ghm_session"
     const val CSRF_HEADER_NAME = "X-CSRF-Token"
@@ -600,7 +676,8 @@ class BrowserSessionManager(
     const val DEFAULT_PAIRING_TTL_MS = 3 * 60 * 1000L // 3 minutes
     const val MAX_PENDING_PAIRINGS = 12
     const val MAX_ACTIVE_SESSIONS = 16
-    private const val KEY_ALIAS = "HotspotBrowserSessionAesKey"
+    const val MODE_KEYSTORE = "Keystore AES-256-GCM"
+    const val MODE_IN_MEMORY_ONLY = "In-Memory Only (Keystore Unavailable)"
 
     fun parseCookieValue(cookieHeader: String?, targetName: String = SESSION_COOKIE_NAME): String? {
       if (cookieHeader.isNullOrBlank()) return null

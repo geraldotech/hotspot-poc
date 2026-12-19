@@ -217,6 +217,12 @@ class HotspotV06RestAndPolicyTest {
 
     override fun probeGlobalHotspotQuota(action: String?, rawLimitValue: Long): String =
       JSONObject().put("ok", true).toString()
+
+    override fun probeDomainDnsCapabilities(): String =
+      JSONObject().put("ok", true).put("samsungNativeDnsSupported", false).toString()
+
+    override fun setTestNetworkTetheringPreference(preferTestNetworks: Boolean): String =
+      JSONObject().put("ok", false).put("preferTestNetworks", preferTestNetworks).put("error", "Test stub").toString()
   }
 
   private data class HttpResponseCaptured(
@@ -483,8 +489,8 @@ class HotspotV06RestAndPolicyTest {
     rec = ClientPolicyStore.recordRawBytesObservation(rec, 15L * 1024L * 1024L, 2000L)
     assertEquals(5L * 1024L * 1024L, rec.trackedUsageBytes)
 
-    // Counter resets (client reconnects) and reports 2 MB -> total must be 5 + 2 = 7 MB
-    rec = ClientPolicyStore.recordRawBytesObservation(rec, 2L * 1024L * 1024L, 3000L)
+    // Counter resets (confirmed epoch reset) and reports 2 MB -> total must be 5 + 2 = 7 MB
+    rec = ClientPolicyStore.recordRawBytesObservation(rec, 2L * 1024L * 1024L, 3000L, confirmedReset = true)
     assertEquals(1, rec.counterResetCount)
     assertEquals(7L * 1024L * 1024L, rec.trackedUsageBytes)
     assertEquals(93L * 1024L * 1024L, rec.remainingQuotaBytes)
@@ -933,18 +939,20 @@ class HotspotV06RestAndPolicyTest {
     composeTestRule.onNodeWithTag("rotate_token_button").performClick()
     assertTrue(rotated)
 
-    // Settings Tab -> Advanced Diagnostics
+    // Settings Tab defaults + Server Tab -> Advanced Diagnostics
     composeTestRule.onNodeWithTag("nav_settings").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("settings_tab_list").performScrollToNode(hasTestTag("default_quota_input"))
     composeTestRule.onNodeWithTag("default_quota_input").performTextInput("200")
-    composeTestRule.onNodeWithTag("settings_tab_list").performScrollToNode(hasTestTag("open_advanced_diagnostics_button"))
+    composeTestRule.onNodeWithTag("nav_server").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("server_tab_list").performScrollToNode(hasTestTag("open_advanced_diagnostics_button"))
     composeTestRule.onNodeWithTag("open_advanced_diagnostics_button").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("advanced_diagnostics_list").assertIsDisplayed()
     composeTestRule.onNodeWithTag("advanced_diagnostics_back_button").performClick()
     composeTestRule.waitForIdle()
-    composeTestRule.onNodeWithTag("settings_tab_list").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("server_tab_list").assertIsDisplayed()
   }
 
   @Test
@@ -2027,7 +2035,7 @@ class HotspotV06RestAndPolicyTest {
           onConfirmPending = {},
           onDismissPending = {},
           onRestartServer = { restarted = true },
-          onUpdateServerConfig = { port, mode, _, _, customIp ->
+          onUpdateServerConfig = { port, mode, _, _, customIp, _ ->
             savedPort = port
             savedMode = mode
             savedCustomIp = customIp

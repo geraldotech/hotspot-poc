@@ -165,6 +165,27 @@ class SoftApPrivilegedService : ISoftApPrivilegedService.Stub {
           .toString()
       }
 
+  override fun probeDomainDnsCapabilities(): String =
+    runCatching { inspector.probeDomainDnsCapabilitiesJson() }
+      .getOrElse { t ->
+        JSONObject()
+          .put("ok", false)
+          .put("error", "probeDomainDnsCapabilities threw ${t.javaClass.name}: ${t.message}")
+          .put("stackTrace", android.util.Log.getStackTraceString(t))
+          .toString()
+      }
+
+  override fun setTestNetworkTetheringPreference(preferTestNetworks: Boolean): String =
+    runCatching { inspector.setTestNetworkTetheringPreferenceJson(preferTestNetworks) }
+      .getOrElse { t ->
+        JSONObject()
+          .put("ok", false)
+          .put("preferTestNetworks", preferTestNetworks)
+          .put("error", "setTestNetworkTetheringPreference threw ${t.javaClass.name}: ${t.message}")
+          .put("stackTrace", android.util.Log.getStackTraceString(t))
+          .toString()
+      }
+
   override fun registerSoftApObservers() {
     runCatching { inspector.registerObservers() }
   }

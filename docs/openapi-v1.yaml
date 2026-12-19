@@ -1,22 +1,29 @@
 openapi: 3.0.3
 info:
   title: Galaxy Hotspot Manager REST API v1
-  version: "0.10"
+  version: "0.13"
   description: |
     Local IPv4-only HTTP/1.1 REST API v1 and same-origin Control Center Web UI embedded in Galaxy Hotspot
-    Access Manager (v0.10) for controlling native Samsung One UI Pause Sharing, querying
+    Manager (v0.13) for controlling native Samsung One UI Pause Sharing (3-dimension state, bounded 15s
+    verification, offline 202 allow-reconnect reconciliation), managing per-client recurring Access
+    Schedules (cross-midnight start-day windows, Android 14 exact/inexact alarm precision), querying
     per-client telemetry/usage, managing custom device aliases, configuring baseline policies
-    (with 0 = unlimited semantics), reading 30-day Room SQLite usage reports, and granting additive credits.
+    (0 = unlimited, independent `pause_reasons` precedence), reading 30-day Room SQLite usage reports,
+    configuring DNS presets/custom IPv4/IPv6 servers, managing domain-blocking rules with guarded
+    opt-in enforcement backends (`CONFIG_ONLY`, `SAMSUNG_NATIVE_DNS`, opt-in `TEST_TUN_SHIZZY_PORT`),
+    reading host device battery/charging/temperature telemetry, and granting additive credits.
 
     The server is disabled by default, supports `HOTSPOT_ONLY`, `LOCALHOST_ONLY`,
-    `ALL_IPV4_INTERFACES` (`0.0.0.0`, IPv6 disabled), and `CUSTOM_ADDRESS` bind modes,
-    serves `assets/web/index.html`, `styles.css`, and `app.js` on same origin, and supports:
+    `SELECTED_INTERFACES`, `ALL_IPV4_INTERFACES` (`0.0.0.0`, IPv6 disabled), and `CUSTOM_ADDRESS`
+    bind modes, serves `assets/web/index.html`, `styles.css`, and `app.js` on same origin, and supports:
     1. **Option A — Explicit 6-Digit Browser Pairing** -> revocable `HttpOnly; SameSite=Strict` cookie + `X-CSRF-Token`.
     2. **Option B — Administrator Master Password** (`POST /api/v1/auth/password`, PBKDF2-HMAC-SHA256 + brute-force lockout).
     3. **Bearer Token Auth** (`Authorization: Bearer ghm_...`) backed by Android Keystore AES-256-GCM
        for external automation scripts and cURL.
 
-    Cross-origin CORS is disabled by default with an optional explicit origin allowlist (wildcards forbidden).
+    Session persistence uses fail-closed Android Keystore AES-256-GCM (never plaintext/Base64 fallback,
+    switching cleanly to `EPHEMERAL_MEMORY_ONLY` if Keystore fails). Cross-origin CORS is disabled by
+    default with an optional explicit origin allowlist (wildcards forbidden).
 
 servers:
   - url: http://{local_hotspot_ip}:{port}
@@ -152,7 +159,7 @@ paths:
 
   /api/v1/status:
     get:
-      summary: Get hotspot, Shizuku, native pause capability, and REST server status
+      summary: Get hotspot, Shizuku, native pause capability, limit enforcement, and REST server status
       operationId: getStatus
       responses:
         "200":
@@ -165,6 +172,42 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "429":
           $ref: "#/components/responses/RateLimited"
+
+  /api/v1/settings/enforcement-mode:
+    get:
+      summary: Get configured and effective limit enforcement strategy (AUTO, SAMSUNG_NATIVE, APP_MANAGED)
+      operationId: getEnforcementMode
+      responses:
+        "200":
+          description: Current enforcement mode configuration and native limit verification flags
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnforcementModeResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      summary: Update limit enforcement strategy (AUTO, SAMSUNG_NATIVE, or APP_MANAGED)
+      operationId: putEnforcementMode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutEnforcementModeRequest"
+      responses:
+        "200":
+          description: Updated enforcement mode resolution
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnforcementModeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
 
   /api/v1/clients:
     get:
@@ -425,7 +468,11 @@ paths:
 
   /api/v1/clients/{mac}/resume:
     post:
-      summary: Resume sharing for a client without Wi-Fi reconnection
+      summary: Clear manual pause and resume sharing if no quota/time/admin limit remains blocking
+      description: |
+        Removes `MANUAL_PAUSE` from `pause_reasons`. If `DATA_QUOTA_EXHAUSTED`, `TIME_LIMIT_EXPIRED`,
+        or `ADMIN_HOLD` remain active, returns HTTP `409 Conflict` (`POLICY_LIMIT_STILL_ACTIVE`)
+        and does not invoke native Samsung resume.
       operationId: resumeClient
       parameters:
         - $ref: "#/components/parameters/ClientMac"
@@ -450,7 +497,11 @@ paths:
         "404":
           $ref: "#/components/responses/ClientNotFound"
         "409":
-          $ref: "#/components/responses/EnforcementFailed"
+          description: Manual pause cleared, or blocked by active limit (`POLICY_LIMIT_STILL_ACTIVE`), or native enforcement failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
         "503":
           $ref: "#/components/responses/NativeUnavailable"
 
@@ -619,6 +670,329 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /api/v1/server/host-device:
+    get:
+      summary: Read host device battery percentage, charging state, and battery temperature (Unknown if unavailable)
+      operationId: getHostDeviceTelemetry
+      responses:
+        "200":
+          description: Host device telemetry snapshot
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/dns/config:
+    get:
+      summary: Get persisted DNS preset/custom configuration, preset catalog, and current enforcement status
+      operationId: getDnsConfig
+      responses:
+        "200":
+          description: Current DNS configuration and presets
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      summary: Validate and save DNS preset or custom IPv4/IPv6 IP literals (rejects invalid hostnames without fallback)
+      operationId: putDnsConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutDnsConfigRequest"
+      responses:
+        "200":
+          description: DNS configuration saved
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /api/v1/dns/restore:
+    post:
+      summary: Restore SYSTEM DNS and stop app-owned domain enforcement with rollback
+      operationId: restoreSystemDns
+      responses:
+        "200":
+          description: System DNS restored
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/dns/test:
+    post:
+      summary: Test DNS resolution against HOST_RESOLVER or HOTSPOT_CLIENT_DNS target (rate-limited)
+      operationId: testDnsResolution
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DnsTestRequest"
+      responses:
+        "200":
+          description: DNS test result identifying exact target and tested servers
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/dns/status:
+    get:
+      summary: Get combined DNS settings, domain rule summary, capability probe, and enforcement status
+      operationId: getDnsStatus
+      responses:
+        "200":
+          description: Combined DNS & domain enforcement status
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/domains/rules:
+    get:
+      summary: List persisted domain rules, global toggle state, and atomic rule_generation_id
+      operationId: listDomainRules
+      responses:
+        "200":
+          description: Domain rule list
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      summary: Validate and add a normalized domain rule (EXACT or INCLUDE_SUBDOMAINS; GLOBAL or CLIENT)
+      operationId: addDomainRule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DomainRuleInput"
+      responses:
+        "201":
+          description: Rule created
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Duplicate rule conflict
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /api/v1/domains/rules/{ruleId}:
+    put:
+      summary: Update an existing domain rule atomically
+      operationId: updateDomainRule
+      parameters:
+        - name: ruleId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Rule updated
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Rule not found
+    delete:
+      summary: Delete a domain rule atomically
+      operationId: deleteDomainRule
+      parameters:
+        - name: ruleId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Rule deleted
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Rule not found
+
+  /api/v1/domains/rules/export:
+    get:
+      summary: Export persisted domain rules as versioned JSON
+      operationId: exportDomainRules
+      responses:
+        "200":
+          description: Versioned JSON rule export
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/domains/rules/import:
+    post:
+      summary: Import validated domain rules JSON (max 64 KB / 250 rules)
+      operationId: importDomainRules
+      responses:
+        "200":
+          description: Imported rules snapshot
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: Payload exceeds 64 KB cap
+
+  /api/v1/domains/toggle:
+    put:
+      summary: Toggle global_blocking_enabled and/or opt-in event_logging_opt_in
+      operationId: toggleDomainSettings
+      responses:
+        "200":
+          description: Updated toggle flags
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/domains/probe:
+    post:
+      summary: Run read-only Shizuku/network capability probe for DNS & domain enforcement paths (rate-limited)
+      operationId: probeDnsDomainCapabilities
+      responses:
+        "200":
+          description: Read-only capability inspection result
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /api/v1/domains/enforcement/start:
+    post:
+      summary: Activate or apply domain enforcement backend (TEST_TUN_SHIZZY_PORT requires opt_in_confirmed=true)
+      operationId: startDomainEnforcement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartDomainEnforcementRequest"
+      responses:
+        "200":
+          description: Enforcement applied or honest capability outcome
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Explicit opt-in required (OPT_IN_REQUIRED) for Test Network TUN or unsupported backend
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
+  /api/v1/domains/enforcement/stop:
+    post:
+      summary: Idempotently stop domain enforcement and execute rollback journal restoration
+      operationId: stopDomainEnforcement
+      responses:
+        "200":
+          description: Enforcement stopped and original network state restored
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/domains/events:
+    get:
+      summary: List opt-in redacted domain filtering events
+      operationId: listDomainEvents
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Capped domain event list
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    delete:
+      summary: Clear stored domain filtering events
+      operationId: clearDomainEvents
+      responses:
+        "200":
+          description: Domain events cleared
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/clients/{mac}/allow-reconnect:
+    post:
+      summary: Queue or execute client resume / allow-reconnect intent (returns 202 Accepted when offline)
+      operationId: allowClientReconnect
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Client resumed and verified online
+        "202":
+          description: Offline allow-reconnect intent persisted; will verify/reconcile on reconnect
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/clients/{mac}/schedules:
+    get:
+      summary: List per-client recurring access schedules, summary, overlap warnings, and next transition
+      operationId: getClientSchedules
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+      responses:
+        "200":
+          description: Schedule summary and windows
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      summary: Replace per-client recurring access schedules (accepts 'schedules' or 'windows' array, max 16)
+      operationId: putClientSchedules
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Schedules saved and evaluated immediately
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+    delete:
+      summary: Delete all recurring schedules for a client and clear SCHEDULE pause reason
+      operationId: deleteClientSchedules
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Schedules deleted
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/clients/{mac}/schedules/override:
+    post:
+      summary: Temporarily suspend or clear active schedule enforcement for N minutes (1..1440, default 60)
+      operationId: overrideClientSchedule
+      parameters:
+        - $ref: "#/components/parameters/ClientMac"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Schedule override applied or cleared
+        "400":
+          $ref: "#/components/responses/InvalidMac"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -778,6 +1152,11 @@ components:
         desired_state:
           type: string
           enum: [ACTIVE, PAUSED]
+        pause_reasons:
+          type: array
+          items:
+            type: string
+            enum: [MANUAL_PAUSE, ADMIN_HOLD, DATA_QUOTA_EXHAUSTED, TIME_LIMIT_EXPIRED]
         operational_status:
           type: string
           enum: [active, paused, applying_pause, applying_resume, failed, unknown]
@@ -840,9 +1219,60 @@ components:
           $ref: "#/components/schemas/LatencyMetrics"
         telemetry_source:
           type: string
+        counter_source:
+          type: string
+          nullable: true
+        discontinuity_count:
+          type: integer
+        telemetry_unavailable:
+          type: boolean
         last_seen_at_ms:
           type: integer
           format: int64
+
+    LimitEnforcementInfo:
+      type: object
+      properties:
+        configured_mode:
+          type: string
+          enum: [AUTO, SAMSUNG_NATIVE, APP_MANAGED]
+        effective_data_mode:
+          type: string
+          enum: [SAMSUNG_NATIVE_LIMIT, APP_MANAGED_PAUSE_SHARING, UNVERIFIED_TELEMETRY]
+        effective_time_mode:
+          type: string
+          enum: [SAMSUNG_NATIVE_LIMIT, APP_MANAGED_PAUSE_SHARING, UNVERIFIED_TELEMETRY]
+        mode_selection_reason:
+          type: string
+        native_data_limit_supported:
+          type: boolean
+        native_time_limit_supported:
+          type: boolean
+        native_data_limit_verified:
+          type: boolean
+        native_time_limit_verified:
+          type: boolean
+
+    PutEnforcementModeRequest:
+      type: object
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [AUTO, SAMSUNG_NATIVE, APP_MANAGED]
+
+    EnforcementModeResponse:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        request_id:
+          type: string
+        timestamp_ms:
+          type: integer
+          format: int64
+        limit_enforcement:
+          $ref: "#/components/schemas/LimitEnforcementInfo"
 
     StatusResponse:
       type: object
@@ -870,6 +1300,8 @@ components:
           type: object
         native_pause_capability:
           type: object
+        limit_enforcement:
+          $ref: "#/components/schemas/LimitEnforcementInfo"
         clients_summary:
           type: object
         rest_server:
@@ -884,10 +1316,14 @@ components:
               nullable: true
             bind_mode:
               type: string
-              enum: [HOTSPOT_ONLY, LOCALHOST_ONLY, ALL_IPV4_INTERFACES, CUSTOM_ADDRESS]
+              enum: [HOTSPOT_ONLY, LOCALHOST_ONLY, SELECTED_INTERFACES, ALL_IPV4_INTERFACES, CUSTOM_ADDRESS]
             custom_bind_ip:
               type: string
               nullable: true
+            selected_bind_interfaces:
+              type: array
+              items:
+                type: string
             bound_interface:
               type: string
               nullable: true
@@ -902,6 +1338,25 @@ components:
               type: array
               items:
                 type: string
+            listener_outcomes:
+              type: array
+              items:
+                type: object
+                properties:
+                  interface_name:
+                    type: string
+                  ip_address:
+                    type: string
+                  category:
+                    type: string
+                  bound:
+                    type: boolean
+                  url:
+                    type: string
+                    nullable: true
+                  error:
+                    type: string
+                    nullable: true
             reachable_url:
               type: string
               nullable: true
@@ -930,6 +1385,9 @@ components:
               type: boolean
             tailscale_status_note:
               type: string
+            session_persistence_mode:
+              type: string
+              enum: [KEYSTORE_ENCRYPTED, EPHEMERAL_MEMORY_ONLY]
             dashboard_bundled:
               type: boolean
             cors_enabled:
@@ -1247,3 +1705,64 @@ components:
                 type: string
               message:
                 type: string
+
+    PutDnsConfigRequest:
+      type: object
+      required: [preset]
+      properties:
+        preset:
+          type: string
+          enum: [SYSTEM, GOOGLE, CLOUDFLARE, ADGUARD, QUAD9, CUSTOM]
+        custom_primary_ipv4:
+          type: string
+        custom_secondary_ipv4:
+          type: string
+        custom_primary_ipv6:
+          type: string
+        custom_secondary_ipv6:
+          type: string
+
+    DnsTestRequest:
+      type: object
+      properties:
+        target:
+          type: string
+          enum: [HOST_RESOLVER, HOTSPOT_CLIENT_DNS]
+          default: HOST_RESOLVER
+        hostname:
+          type: string
+          maxLength: 253
+          default: example.com
+
+    DomainRuleInput:
+      type: object
+      required: [domain]
+      properties:
+        domain:
+          type: string
+          maxLength: 260
+        match_mode:
+          type: string
+          enum: [EXACT, INCLUDE_SUBDOMAINS]
+          default: INCLUDE_SUBDOMAINS
+        scope:
+          type: string
+          enum: [GLOBAL, CLIENT]
+          default: GLOBAL
+        client_mac:
+          type: string
+          nullable: true
+        enabled:
+          type: boolean
+          default: true
+
+    StartDomainEnforcementRequest:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum: [CONFIG_ONLY, AUTO, SAMSUNG_NATIVE_DNS, TEST_TUN_SHIZZY_PORT]
+          default: AUTO
+        opt_in_confirmed:
+          type: boolean
+          default: false

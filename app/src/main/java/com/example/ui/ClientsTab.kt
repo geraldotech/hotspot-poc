@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -65,7 +66,10 @@ import com.example.model.HotspotRuntimeState
 import com.example.model.HotspotUiState
 import com.example.model.LastPolicyVerificationSummary
 import com.example.model.PauseObservedState
+import com.example.model.PauseReason
+import com.example.model.SharingAuthState
 import com.example.model.TestClient
+import com.example.schedule.ScheduleEvaluator
 
 @Composable
 fun ClientsTabContent(
@@ -75,6 +79,9 @@ fun ClientsTabContent(
   onEditLabel: (TestClient) -> Unit,
   onOpenCredits: (TestClient) -> Unit,
   onOpenPolicy: (TestClient) -> Unit,
+  onOpenSchedule: (TestClient) -> Unit = {},
+  onAllowReconnect: (TestClient) -> Unit = {},
+  onOverrideSchedule: (TestClient) -> Unit = {},
   onResetUsageBaseline: (TestClient) -> Unit = {},
 ) {
   LazyColumn(
@@ -146,6 +153,9 @@ fun ClientsTabContent(
           onEditLabel = { onEditLabel(client) },
           onOpenCredits = { onOpenCredits(client) },
           onOpenPolicy = { onOpenPolicy(client) },
+          onOpenSchedule = { onOpenSchedule(client) },
+          onAllowReconnect = { onAllowReconnect(client) },
+          onOverrideSchedule = { onOverrideSchedule(client) },
           onResetUsageBaseline = { onResetUsageBaseline(client) },
         )
       }
@@ -163,6 +173,9 @@ private fun ClientCardItem(
   onEditLabel: () -> Unit,
   onOpenCredits: () -> Unit,
   onOpenPolicy: () -> Unit,
+  onOpenSchedule: () -> Unit = {},
+  onAllowReconnect: () -> Unit = {},
+  onOverrideSchedule: () -> Unit = {},
   onResetUsageBaseline: () -> Unit = {},
 ) {
   var showDetails by remember(client.associationMac) { mutableStateOf(false) }
@@ -273,31 +286,96 @@ private fun ClientCardItem(
         )
         val (pauseBg, pauseFg) = pauseObservedColors(client.pauseState)
         StatusPill(
-          text = "Platform: ${client.pauseState.label}",
+          text = "Platform: ${client.pauseState.label} (${client.nativeEnforcementState.label})",
           containerColor = pauseBg,
           contentColor = pauseFg,
           modifier = Modifier.testTag("client_pause_status_${client.associationMac}"),
         )
+        if (client.offlineResumePending) {
+          StatusPill(
+            text = "Reconnect Release Pending",
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            modifier = Modifier.testTag("client_offline_resume_${client.associationMac}"),
+          )
+        }
+        val activeReasons = pol?.effectivePauseReasons.orEmpty()
+        activeReasons.forEach { reason ->
+          StatusPill(
+            text = reason.label,
+            containerColor = MaterialTheme.colorScheme.errorContainer,
+            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            modifier = Modifier.testTag("client_pause_reason_${client.associationMac}_${reason.wireName}"),
+          )
+        }
       }
 
-      // Usage & Quota Progress Bar (clean separation of Policy vs Credits)
+      val activeReasons = pol?.effectivePauseReasons.orEmpty()
+      if (activeReasons.isNotEmpty()) {
+        val reasonNote =
+          when {
+            PauseReason.MANUAL_PAUSE in activeReasons &&
+              (PauseReason.DATA_QUOTA_EXHAUSTED in activeReasons || PauseReason.TIME_LIMIT_EXPIRED in activeReasons) ->
+              "Manual Pause + Limit Exhausted active: grant credits or reset baseline AND tap Resume to restore access."
+            PauseReason.MANUAL_PAUSE in activeReasons && PauseReason.SCHEDULE in activeReasons ->
+              "Manual Pause + Access Schedule active: both must be cleared/resumed before access restores."
+            PauseReason.MANUAL_PAUSE in activeReasons ->
+              "Manual Pause active: adding credits or resetting baseline preserves this manual pause until you tap Resume."
+            PauseReason.SCHEDULE in activeReasons ->
+              "Access Schedule active (${ScheduleEvaluator.formatTransitionLabel(client.nextScheduleTransition)}). Tap Override (1h) or wait for window end."
+            PauseReason.DATA_QUOTA_EXHAUSTED in activeReasons || PauseReason.TIME_LIMIT_EXPIRED in activeReasons ->
+              "Limit Exhausted: Resume will be rejected until you add credits, raise base limits, or reset baseline."
+            PauseReason.ADMIN_HOLD in activeReasons ->
+              "Admin Hold active: clear policy or explicitly disable pause to restore access."
+            else -> null
+          }
+        if (reasonNote != null) {
+          Text(
+            text = reasonNote,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.testTag("client_pause_reason_note_${client.associationMac}"),
+          )
+        }
+      }
+      client.scheduleSummary?.takeIf { it.totalCount > 0 }?.let { sched ->
+        val nextText = ScheduleEvaluator.formatTransitionLabel(sched.nextTransition ?: client.nextScheduleTransition)
+        Text(
+          text = "Schedule (${sched.enabledCount}/${sched.totalCount} active) · Next: $nextText",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.testTag("client_schedule_summary_${client.associationMac}"),
+        )
+      }
+
+      // Unified Quota / Balance Summary (0/null quota -> Unlimited; missing counter -> Unavailable)
+      val counterUnavailable =
+        consumedBytes == null && client.telemetrySource.equals("Unavailable", ignoreCase = true)
+      val unlimitedQuota = capBytes == null || capBytes <= 0L
       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Text(
-            text = "Data Consumed: ${formatBytes(consumedBytes)}",
+            text =
+              if (counterUnavailable) "Consumed: Unavailable"
+              else "Consumed: ${formatBytes(consumedBytes)}",
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
+            color =
+              if (counterUnavailable) MaterialTheme.colorScheme.tertiary
+              else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.testTag("client_consumed_text_${client.associationMac}"),
           )
-          if (capBytes != null && capBytes > 0L) {
-            Text(
-              text = "${formatBytes(pol.remainingQuotaBytes)} left / ${pol.dataQuotaMb} MB",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
-          }
+          Text(
+            text =
+              if (unlimitedQuota) "Allowance: Unlimited · Remaining: Unlimited"
+              else "Remaining: ${formatBytes(pol.remainingQuotaBytes)} / ${pol.dataQuotaMb} MB",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.testTag("client_allowance_text_${client.associationMac}"),
+          )
         }
         if (capBytes != null && capBytes > 0L) {
           val fraction = ((consumedBytes ?: 0L).toFloat() / capBytes.toFloat()).coerceIn(0f, 1f)
@@ -309,11 +387,12 @@ private fun ClientCardItem(
         if (pol != null) {
           val remainStr = formatRemainingTime(pol.expiresAtMs)
           val parts = buildList {
-            pol.policyQuotaMb?.let { add("Policy: ${it}MB") }
+            pol.policyQuotaMb?.let { add("Policy: ${it}MB") } ?: add("Policy: Unlimited")
             if (pol.bonusCreditMb > 0L) add("Bonus: +${pol.bonusCreditMb}MB")
-            pol.policyTimeMinutes?.let { add("Base time: ${it}m") }
+            pol.policyTimeMinutes?.let { add("Time: ${it}m") }
             if (pol.bonusCreditMinutes > 0) add("+${pol.bonusCreditMinutes}m credit")
             remainStr?.let { add("Time left: $it") }
+            if (pol.discontinuityCount > 0) add("Discont: ${pol.discontinuityCount}")
             if (pol.isExpired && !pol.expiredReason.isNullOrBlank()) add(pol.expiredReason)
           }
           if (parts.isNotEmpty()) {
@@ -327,37 +406,83 @@ private fun ClientCardItem(
         }
       }
 
-      // Primary actions: Pause / Resume
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
+      // Single Contextual Primary Action: Pause / Resume / Allow Reconnect (disabled while in-flight)
+      val isInFlightUi = client.operationalStatus.isInFlightRequest
+      val isPausedUi =
+        client.operationalStatus.isPausedDisplay ||
+          client.pauseState == PauseObservedState.PAUSED_VERIFIED ||
+          (!isInFlightUi && client.desiredSharing == SharingAuthState.PAUSED)
+      val canInvokeOfflineOrOnline =
+        canInvokePause || !client.isCurrentlyAssociated
+      if (isPausedUi) {
+        Button(
+          onClick = { if (!client.isCurrentlyAssociated) onAllowReconnect() else onResume() },
+          enabled = canInvokeOfflineOrOnline && !isInFlightUi,
+          modifier = Modifier.fillMaxWidth().testTag("resume_client_${client.associationMac}"),
+        ) {
+          Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(
+            text =
+              when {
+                isInFlightUi -> "Resuming..."
+                !client.isCurrentlyAssociated -> "Allow Reconnect"
+                else -> stringResource(R.string.action_resume_sharing)
+              },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      } else {
+        if (client.offlineResumePending && !client.isCurrentlyAssociated) {
+          OutlinedButton(
+            onClick = onAllowReconnect,
+            modifier = Modifier.fillMaxWidth().testTag("allow_reconnect_${client.associationMac}"),
+          ) {
+            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Retry Reconnect Release", maxLines = 1, overflow = TextOverflow.Ellipsis)
+          }
+        }
         Button(
           onClick = onPause,
-          enabled = canInvokePause,
+          enabled = canInvokeOfflineOrOnline && !isInFlightUi,
           colors =
             ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.tertiary,
               contentColor = MaterialTheme.colorScheme.onTertiary,
             ),
-          modifier = Modifier.weight(1f).testTag("pause_client_${client.associationMac}"),
+          modifier = Modifier.fillMaxWidth().testTag("pause_client_${client.associationMac}"),
         ) {
           Icon(Icons.Filled.PauseCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(4.dp))
-          Text(stringResource(R.string.action_pause_sharing), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        OutlinedButton(
-          onClick = onResume,
-          enabled = canInvokePause,
-          modifier = Modifier.weight(1f).testTag("resume_client_${client.associationMac}"),
-        ) {
-          Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-          Spacer(Modifier.width(4.dp))
-          Text(stringResource(R.string.action_resume_sharing), maxLines = 1, overflow = TextOverflow.Ellipsis)
+          Spacer(Modifier.width(6.dp))
+          Text(
+            text =
+              when {
+                client.operationalStatus == ClientOperationalStatus.PAUSE_REQUESTED ||
+                  client.operationalStatus == ClientOperationalStatus.APPLYING_PAUSE -> "Pausing..."
+                client.operationalStatus == ClientOperationalStatus.RESUME_REQUESTED ||
+                  client.operationalStatus == ClientOperationalStatus.APPLYING_RESUME -> "Resuming..."
+                else -> stringResource(R.string.action_pause_sharing)
+              },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
         }
       }
 
-      // Secondary actions: + Credits, Set Base Policy & Reset Baseline
+      if (PauseReason.SCHEDULE in activeReasons) {
+        OutlinedButton(
+          onClick = onOverrideSchedule,
+          modifier = Modifier.fillMaxWidth().testTag("override_schedule_${client.associationMac}"),
+        ) {
+          Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(6.dp))
+          Text("Override Schedule (1h)", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+      }
+
+      // Secondary actions: + Credits, Policy, Schedule
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -372,11 +497,19 @@ private fun ClientCardItem(
         }
         OutlinedButton(
           onClick = onOpenPolicy,
-          modifier = Modifier.weight(1.25f).testTag("policy_client_${client.associationMac}"),
+          modifier = Modifier.weight(1.1f).testTag("policy_client_${client.associationMac}"),
         ) {
           Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(4.dp))
-          Text(stringResource(R.string.action_policy_credits), maxLines = 1, overflow = TextOverflow.Ellipsis)
+          Text("Policy", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        OutlinedButton(
+          onClick = onOpenSchedule,
+          modifier = Modifier.weight(1.1f).testTag("schedule_client_${client.associationMac}"),
+        ) {
+          Icon(Icons.Filled.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(Modifier.width(4.dp))
+          Text("Schedule", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
       }
 
@@ -409,10 +542,14 @@ private fun ClientCardItem(
         ) {
           HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
           KeyValueRow("MAC Address", client.associationMac + (client.matchedMacFormat?.let { " (key=$it)" } ?: ""))
-          KeyValueRow("1. Desired State", client.desiredSharing.name)
+          KeyValueRow("Association State", client.associationState.label)
+          KeyValueRow("1. Desired State", "${client.desiredSharing.name} (offlineResumePending=${client.offlineResumePending})")
           KeyValueRow("2. Policy Saved", client.policySavedStatus.label)
           KeyValueRow("3. Native API Call", client.nativeApiCallStatus.label)
-          KeyValueRow("4. Platform State", client.pauseState.label)
+          KeyValueRow("4. Platform State", "${client.pauseState.label} / ${client.nativeEnforcementState.label}")
+          client.nativeVerificationTimestampMs?.let { ts ->
+            KeyValueRow("Verification Time", "${formatClock(ts)} (${client.nativeVerificationProvenance ?: "-"})")
+          }
           KeyValueRow("5. Connectivity", client.connectivityStatus.label)
           KeyValueRow("6. Enforcement Verdict", client.enforcementVerdict.label)
 
@@ -423,7 +560,7 @@ private fun ClientCardItem(
           )
           KeyValueRow(
             "Counters (${client.telemetrySource})",
-            "Rx=${formatBytes(client.rxBytes)} · Tx=${formatBytes(client.txBytes)} · Resets=${pol?.counterResetCount ?: 0}",
+            "Rx=${formatBytes(client.rxBytes)} · Tx=${formatBytes(client.txBytes)} · Resets=${pol?.counterResetCount ?: 0} · Discont=${pol?.discontinuityCount ?: 0}",
           )
           if (client.pauseNote.isNotBlank()) {
             Text(
@@ -496,8 +633,10 @@ private fun pauseObservedColors(state: PauseObservedState): Pair<Color, Color> =
     PauseObservedState.SHARING_ACTIVE ->
       MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
     PauseObservedState.PAUSED_VERIFIED,
-    PauseObservedState.CALL_SUCCEEDED_PAUSE_UNVERIFIED ->
+    PauseObservedState.CALL_SUCCEEDED_PAUSE_UNVERIFIED,
+    PauseObservedState.UNVERIFIED_DISCONNECTED ->
       MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+    PauseObservedState.NATIVE_NOT_PAUSED,
     PauseObservedState.PERMISSION_DENIED,
     PauseObservedState.FAILED ->
       MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
@@ -524,10 +663,14 @@ private fun verdictColors(verdict: EnforcementVerdict): Pair<Color, Color> =
 @Composable
 private fun operationalStatusColors(status: ClientOperationalStatus): Pair<Color, Color> =
   when (status) {
-    ClientOperationalStatus.ACTIVE ->
+    ClientOperationalStatus.ACTIVE,
+    ClientOperationalStatus.RESUME_APPLIED_VERIFIED ->
       MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-    ClientOperationalStatus.PAUSED ->
+    ClientOperationalStatus.PAUSED,
+    ClientOperationalStatus.PAUSE_APPLIED_VERIFIED ->
       MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+    ClientOperationalStatus.PAUSE_REQUESTED,
+    ClientOperationalStatus.RESUME_REQUESTED,
     ClientOperationalStatus.APPLYING_PAUSE,
     ClientOperationalStatus.APPLYING_RESUME ->
       MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer

@@ -2,6 +2,7 @@ package com.example.server
 
 import com.example.logging.StructuredDiagnosticLogger
 import com.example.model.HttpRequestAuditEntry
+import com.example.model.ListenerBindOutcome
 import com.example.model.RestBindMode
 import com.example.model.RestServerStatus
 import com.example.model.RestServerUiState
@@ -45,8 +46,8 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 
 /**
- * Pure-Kotlin coroutine HTTP/1.1 embedded REST server bound explicitly to an IPv4 socket
- * (Hotspot, Loopback, Custom IPv4, or explicit All IPv4 0.0.0.0; IPv6 disabled).
+ * Pure-Kotlin coroutine HTTP/1.1 embedded REST server bound explicitly to one or more IPv4 sockets
+ * (Hotspot, Loopback, Selected Interfaces multi-bind, Custom IPv4, or explicit All IPv4 0.0.0.0; IPv6 disabled).
  * Enforces header/body size limits, socket timeouts, concurrency caps, and orderly shutdown.
  */
 class EmbeddedRestServer(
@@ -64,13 +65,18 @@ class EmbeddedRestServer(
   },
 ) {
 
+  private data class ActiveListener(
+    val target: BindTarget,
+    val socket: ServerSocket,
+    val acceptJob: Job,
+  )
+
   private val lifecycleMutex = Mutex()
   private val concurrencyLimiter = Semaphore(MAX_CONCURRENT_REQUESTS)
   private val activeSockets = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
 
   private var serverScope: CoroutineScope? = null
-  private var acceptJob: Job? = null
-  private var serverSocket: ServerSocket? = null
+  private val activeListenersList = mutableListOf<ActiveListener>()
 
   private val _state = MutableStateFlow(RestServerUiState())
   val state: StateFlow<RestServerUiState> = _state.asStateFlow()
@@ -83,11 +89,18 @@ class EmbeddedRestServer(
     val hotspot = ifaces.firstOrNull { it.category == "HOTSPOT_DOWNSTREAM" && it.isEligible }
     _state.update { current ->
       val isRunning = current.status == RestServerStatus.RUNNING
-      val boundStillPresent =
-        if (isRunning && current.boundIp != null && current.boundIp != "127.0.0.1" && current.boundIp != "0.0.0.0") {
-          ifaces.any { it.ipv4Address == current.boundIp && it.isEligible }
+      val activeOutcomes = current.listenerOutcomes.filter { it.bound }
+      val boundIpsToCheck =
+        if (activeOutcomes.isNotEmpty()) activeOutcomes.map { it.ipv4Address }
+        else listOfNotNull(current.boundIp)
+      val lostBoundIp =
+        if (isRunning) {
+          boundIpsToCheck.firstOrNull { ip ->
+            ip != "127.0.0.1" && !ip.startsWith("127.") && ip != "0.0.0.0" &&
+              ifaces.none { it.ipv4Address == ip && it.isEligible }
+          }
         } else {
-          true
+          null
         }
       val activePort = current.boundPort ?: current.port
       val activeMode = current.boundMode ?: current.bindMode
@@ -100,6 +113,7 @@ class EmbeddedRestServer(
           boundInterface = current.boundInterface,
           discovered = ifaces,
           vpnTransportDetected = snap.vpnTransportDetected,
+          boundTargets = current.listenerOutcomes,
         )
       current.copy(
         availableInterfaces = ifaces,
@@ -115,8 +129,8 @@ class EmbeddedRestServer(
         tailscaleStatusNote = access.tailscaleStatusNote,
         activeListeners = access.activeListeners,
         lastError =
-          if (!boundStillPresent && isRunning) {
-            "Bound interface ${current.boundInterface ?: ""} (${current.boundIp}) lost its IP address. Restart server."
+          if (lostBoundIp != null && isRunning) {
+            "Bound listener IP $lostBoundIp lost its active interface. Restart server."
           } else {
             current.lastError
           },
@@ -130,6 +144,7 @@ class EmbeddedRestServer(
     selectedInterfaceName: String?,
     allowedCorsOrigins: List<String>? = null,
     customBindIp: String? = null,
+    selectedInterfaceAddresses: List<String>? = null,
   ) {
     val cleanPort = port.coerceIn(1024, 65535)
     _state.update {
@@ -137,6 +152,7 @@ class EmbeddedRestServer(
         port = cleanPort,
         bindMode = bindMode,
         selectedInterfaceName = selectedInterfaceName,
+        selectedInterfaceAddresses = selectedInterfaceAddresses ?: it.selectedInterfaceAddresses,
         customBindIp = customBindIp,
         allowedCorsOrigins = allowedCorsOrigins ?: it.allowedCorsOrigins,
       )
@@ -150,11 +166,13 @@ class EmbeddedRestServer(
   fun updateBrowserSessionsSnapshot(
     pendingPairings: List<com.example.model.PendingBrowserPairing>,
     activeSessions: List<com.example.model.ApprovedBrowserSession>,
+    sessionPersistenceMode: String? = null,
   ) {
     _state.update {
       it.copy(
         pendingPairings = pendingPairings,
         activeBrowserSessions = activeSessions,
+        sessionPersistenceMode = sessionPersistenceMode ?: it.sessionPersistenceMode,
       )
     }
   }
@@ -173,6 +191,7 @@ class EmbeddedRestServer(
     bindMode: RestBindMode,
     selectedInterfaceName: String? = null,
     customBindIp: String? = null,
+    selectedInterfaceAddresses: List<String> = emptyList(),
   ): Boolean = lifecycleMutex.withLock {
     val cleanPort = if (port in 1024..65535) port else {
       _state.update {
@@ -192,6 +211,7 @@ class EmbeddedRestServer(
         port = cleanPort,
         bindMode = bindMode,
         selectedInterfaceName = selectedInterfaceName,
+        selectedInterfaceAddresses = selectedInterfaceAddresses,
         customBindIp = customBindIp,
         lastError = null,
       )
@@ -205,9 +225,10 @@ class EmbeddedRestServer(
         customBindIp = customBindIp,
         discovered = snap.interfaces,
         vpnTransportDetected = snap.vpnTransportDetected,
+        selectedInterfaceAddresses = selectedInterfaceAddresses,
       )
 
-    if (!resolution.ok || resolution.inetAddress == null || resolution.ipAddress == null) {
+    if (!resolution.ok || resolution.targets.isEmpty()) {
       val err = resolution.error ?: "Unable to resolve an eligible IPv4 bind address."
       logger.logInfo("REST_SERVER_ERR", "Start failed: $err")
       val access =
@@ -236,6 +257,8 @@ class EmbeddedRestServer(
           boundInterface = null,
           boundCustomIp = null,
           boundSelectedInterfaceName = null,
+          boundSelectedInterfaceAddresses = emptyList(),
+          listenerOutcomes = emptyList(),
           reachableUrl = null,
           localhostAccessUrl = null,
           hotspotAccessUrl = null,
@@ -247,70 +270,133 @@ class EmbeddedRestServer(
       return@withLock false
     }
 
-    val sock =
-      try {
-        createBoundServerSocket(resolution.inetAddress, cleanPort)
-      } catch (be: BindException) {
-        val msg = "Port $cleanPort on ${resolution.ipAddress} is already in use (${be.message})."
-        logger.logInfo("REST_SERVER_ERR", msg)
-        _state.update {
-          it.copy(
-            status = RestServerStatus.ERROR,
-            lastError = msg,
-            availableInterfaces = resolution.availableInterfaces,
-          )
-        }
-        return@withLock false
-      } catch (t: Throwable) {
-        val msg = "Failed to bind ${resolution.ipAddress}:$cleanPort: ${t.javaClass.simpleName}: ${t.message}"
-        logger.logInfo("REST_SERVER_ERR", msg)
-        _state.update {
-          it.copy(
-            status = RestServerStatus.ERROR,
-            lastError = msg,
-            availableInterfaces = resolution.availableInterfaces,
-          )
-        }
-        return@withLock false
-      }
+    val outcomes = mutableListOf<ListenerBindOutcome>()
+    resolution.resolutionErrors.forEach { errMsg ->
+      outcomes.add(
+        ListenerBindOutcome(
+          interfaceName = "unresolved",
+          ipv4Address = "-",
+          port = cleanPort,
+          bound = false,
+          error = errMsg,
+        )
+      )
+    }
 
-    val actualPort = sock.localPort
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    var boundPort: Int? = null
+    val boundPairs = mutableListOf<Pair<BindTarget, ServerSocket>>()
+
+    for (target in resolution.targets) {
+      val targetPort = boundPort ?: cleanPort
+      try {
+        val sock = createBoundServerSocket(target.inetAddress, targetPort)
+        val actualPort = sock.localPort
+        if (boundPort == null) boundPort = actualPort
+        boundPairs.add(target to sock)
+        outcomes.add(
+          ListenerBindOutcome(
+            interfaceName = target.interfaceName,
+            ipv4Address = target.ipAddress,
+            port = actualPort,
+            bound = true,
+            error = null,
+          )
+        )
+      } catch (be: BindException) {
+        val msg = "Port $targetPort on ${target.ipAddress} (${target.interfaceName}) already in use (${be.message})."
+        logger.logInfo("REST_SERVER_ERR", msg)
+        outcomes.add(
+          ListenerBindOutcome(
+            interfaceName = target.interfaceName,
+            ipv4Address = target.ipAddress,
+            port = targetPort,
+            bound = false,
+            error = msg,
+          )
+        )
+      } catch (t: Throwable) {
+        val msg = "Failed to bind ${target.ipAddress}:$targetPort (${target.interfaceName}): ${t.javaClass.simpleName}: ${t.message}"
+        logger.logInfo("REST_SERVER_ERR", msg)
+        outcomes.add(
+          ListenerBindOutcome(
+            interfaceName = target.interfaceName,
+            ipv4Address = target.ipAddress,
+            port = targetPort,
+            bound = false,
+            error = msg,
+          )
+        )
+      }
+    }
+
+    if (boundPairs.isEmpty()) {
+      runCatching { scope.cancel() }
+      val firstErr = outcomes.firstNotNullOfOrNull { it.error } ?: "Failed to bind any IPv4 socket on port $cleanPort."
+      _state.update {
+        it.copy(
+          status = RestServerStatus.ERROR,
+          lastError = firstErr,
+          listenerOutcomes = outcomes,
+          availableInterfaces = resolution.availableInterfaces,
+          boundIp = null,
+          boundPort = null,
+          boundMode = null,
+          boundInterface = null,
+          boundCustomIp = null,
+          boundSelectedInterfaceName = null,
+          boundSelectedInterfaceAddresses = emptyList(),
+          activeListeners = emptyList(),
+        )
+      }
+      return@withLock false
+    }
+
+    serverScope = scope
+    boundPairs.forEach { (target, sock) ->
+      val job =
+        scope.launch {
+          while (isActive && !sock.isClosed) {
+            val client =
+              try {
+                sock.accept()
+              } catch (_: SocketException) {
+                break
+              } catch (_: IOException) {
+                if (sock.isClosed) break
+                continue
+              }
+            launch {
+              handleConnection(client)
+            }
+          }
+        }
+      activeListenersList.add(ActiveListener(target, sock, job))
+    }
+
+    val actualPort = boundPort ?: cleanPort
+    val firstTarget = boundPairs.first().first
     val access =
       LocalNetworkResolver.computeAccessSummary(
         isRunning = true,
         port = actualPort,
         bindMode = bindMode,
-        boundIp = resolution.ipAddress,
-        boundInterface = resolution.interfaceName,
+        boundIp = firstTarget.ipAddress,
+        boundInterface = firstTarget.interfaceName,
         discovered = resolution.availableInterfaces,
         vpnTransportDetected = resolution.vpnTransportDetected,
+        boundTargets = outcomes,
       )
-    val url = access.primaryBaseUrl ?: "http://${resolution.ipAddress}:$actualPort"
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    serverSocket = sock
-    serverScope = scope
-
-    acceptJob =
-      scope.launch {
-        while (isActive && !sock.isClosed) {
-          val client =
-            try {
-              sock.accept()
-            } catch (_: SocketException) {
-              break
-            } catch (_: IOException) {
-              if (sock.isClosed) break
-              continue
-            }
-          launch {
-            handleConnection(client)
-          }
-        }
-      }
+    val url = access.primaryBaseUrl ?: "http://${firstTarget.ipAddress}:$actualPort"
+    val failedNotes = outcomes.filter { !it.bound && !it.error.isNullOrBlank() }.mapNotNull { it.error }
+    val partialError = failedNotes.takeIf { it.isNotEmpty() }?.joinToString("; ")
+    val boundIfaceLabel =
+      if (boundPairs.size > 1) "${firstTarget.interfaceName} (+${boundPairs.size - 1})"
+      else firstTarget.interfaceName
 
     logger.logInfo(
       "REST_SERVER",
-      "Started IPv4-only listener ${resolution.ipAddress}:$actualPort (iface=${resolution.interfaceName}, mode=${bindMode.name}, primary=$url)",
+      "Started ${boundPairs.size} IPv4 listener(s) on port $actualPort (${boundPairs.joinToString { "${it.first.ipAddress}@${it.first.interfaceName}" }}, mode=${bindMode.name}, primary=$url)",
     )
     _state.update {
       it.copy(
@@ -318,13 +404,16 @@ class EmbeddedRestServer(
         port = actualPort,
         bindMode = bindMode,
         selectedInterfaceName = selectedInterfaceName,
+        selectedInterfaceAddresses = selectedInterfaceAddresses,
         customBindIp = customBindIp,
-        boundIp = resolution.ipAddress,
+        boundIp = firstTarget.ipAddress,
         boundPort = actualPort,
         boundMode = bindMode,
-        boundInterface = resolution.interfaceName,
+        boundInterface = boundIfaceLabel,
         boundCustomIp = customBindIp,
         boundSelectedInterfaceName = selectedInterfaceName,
+        boundSelectedInterfaceAddresses = selectedInterfaceAddresses,
+        listenerOutcomes = outcomes,
         reachableUrl = url,
         localhostAccessUrl = access.localhostUrl,
         hotspotAccessUrl = access.hotspotUrl,
@@ -339,7 +428,7 @@ class EmbeddedRestServer(
         hotspotInterfaceName = resolution.hotspotInterfaceName,
         availableInterfaces = resolution.availableInterfaces,
         startedAtMs = System.currentTimeMillis(),
-        lastError = null,
+        lastError = partialError,
       )
     }
     true
@@ -354,23 +443,25 @@ class EmbeddedRestServer(
     bindMode: RestBindMode = _state.value.bindMode,
     selectedInterfaceName: String? = _state.value.selectedInterfaceName,
     customBindIp: String? = _state.value.customBindIp,
+    selectedInterfaceAddresses: List<String> = _state.value.selectedInterfaceAddresses,
   ): Boolean {
     stop()
-    return start(port, bindMode, selectedInterfaceName, customBindIp)
+    return start(port, bindMode, selectedInterfaceName, customBindIp, selectedInterfaceAddresses)
   }
 
   private fun stopLocked() {
-    val wasRunning = serverSocket != null || _state.value.status == RestServerStatus.RUNNING
+    val wasRunning = activeListenersList.isNotEmpty() || _state.value.status == RestServerStatus.RUNNING
     if (wasRunning) {
       _state.update { it.copy(status = RestServerStatus.STOPPING) }
     }
-    runCatching { acceptJob?.cancel() }
-    runCatching { serverSocket?.close() }
+    activeListenersList.forEach { listener ->
+      runCatching { listener.acceptJob.cancel() }
+      runCatching { listener.socket.close() }
+    }
+    activeListenersList.clear()
     activeSockets.forEach { sock -> runCatching { sock.close() } }
     activeSockets.clear()
     runCatching { serverScope?.cancel() }
-    acceptJob = null
-    serverSocket = null
     serverScope = null
 
     if (wasRunning) {
@@ -400,6 +491,8 @@ class EmbeddedRestServer(
         boundInterface = null,
         boundCustomIp = null,
         boundSelectedInterfaceName = null,
+        boundSelectedInterfaceAddresses = emptyList(),
+        listenerOutcomes = emptyList(),
         reachableUrl = null,
         localhostAccessUrl = null,
         hotspotAccessUrl = null,
@@ -461,12 +554,17 @@ class EmbeddedRestServer(
         if (parsed is ParseResult.Error) {
           runCatching { socket.shutdownOutput() }
           runCatching {
+            val targetDrain = parsed.drainBytesHint.coerceAtMost(262_144)
+            socket.soTimeout = 150
             val drainBuf = ByteArray(8192)
             var drained = 0
-            while (drained < 262_144 && input.available() > 0) {
-              val n = input.read(drainBuf, 0, drainBuf.size)
+            while (drained < targetDrain || input.available() > 0) {
+              val remaining = (targetDrain - drained).coerceAtLeast(0)
+              val toRead = if (remaining > 0) minOf(drainBuf.size, remaining) else drainBuf.size
+              val n = input.read(drainBuf, 0, toRead)
               if (n <= 0) break
               drained += n
+              if (drained >= 262_144) break
             }
           }
         }
@@ -512,7 +610,7 @@ class EmbeddedRestServer(
 
   private sealed interface ParseResult {
     data class Ok(val req: HttpRequestData) : ParseResult
-    data class Error(val response: HttpResponseData) : ParseResult
+    data class Error(val response: HttpResponseData, val drainBytesHint: Int = 0) : ParseResult
   }
 
   private fun readHttpRequest(input: BufferedInputStream, remoteIp: String): ParseResult {
@@ -590,12 +688,14 @@ class EmbeddedRestServer(
         }
         if (parsedLen > MAX_BODY_BYTES) {
           return ParseResult.Error(
-            simpleError(
-              413,
-              "Payload Too Large",
-              "PAYLOAD_TOO_LARGE",
-              "Request body $parsedLen bytes exceeds limit of $MAX_BODY_BYTES bytes.",
-            )
+            response =
+              simpleError(
+                413,
+                "Payload Too Large",
+                "PAYLOAD_TOO_LARGE",
+                "Request body $parsedLen bytes exceeds limit of $MAX_BODY_BYTES bytes.",
+              ),
+            drainBytesHint = parsedLen,
           )
         }
         parsedLen

@@ -36,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.PauseReason
 import com.example.model.TestClient
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -124,28 +125,42 @@ fun ClientPolicyDialog(
             verticalArrangement = Arrangement.spacedBy(2.dp),
           ) {
             if (pol != null) {
+              val reasons = pol.effectivePauseReasons
               Text(
                 text =
                   buildString {
                     append("Status: ${client.operationalStatus.label} · Policy v${pol.policyVersion}")
+                    if (reasons.isNotEmpty()) {
+                      append(" · Reasons: ${reasons.joinToString(", ") { it.label }}")
+                    }
                     if (pol.isExpired) append(" · EXPIRED (${pol.expiredReason ?: "limit reached"})")
                   },
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
                 color =
-                  if (pol.isExpired) MaterialTheme.colorScheme.error
+                  if (pol.isExpired || reasons.isNotEmpty()) MaterialTheme.colorScheme.error
                   else MaterialTheme.colorScheme.onSurface,
               )
+              if (PauseReason.MANUAL_PAUSE in reasons) {
+                Text(
+                  text = "Manual Pause stays active after +Credits or Reset Baseline until you explicitly tap Resume.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.error,
+                )
+              }
             }
+            val consumedUnavailable =
+              pol?.trackedUsageBytes == null && client.totalBytes == null && client.telemetrySource.equals("Unavailable", ignoreCase = true)
             Text(
               text =
-                "Tracked Consumed: ${formatBytes(consumedBytes)} · Baseline: ${formatBytes(baselineBytes)}",
+                "Consumed: ${if (consumedUnavailable) "Unavailable" else formatBytes(consumedBytes)} · Baseline: ${formatBytes(baselineBytes)}" +
+                  if ((pol?.discontinuityCount ?: 0) > 0) " · Discont: ${pol?.discontinuityCount}" else "",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
               text =
-                "Remaining Quota: ${pol?.remainingQuotaBytes?.let { formatBytes(it) } ?: "Unlimited"} · Effective Cap: ${pol?.dataQuotaMb?.let { "${it}MB" } ?: "Unlimited"} · ${pol?.timeLimitMinutes?.let { "${it}m" } ?: "Unlimited"}",
+                "Remaining: ${pol?.remainingQuotaBytes?.let { formatBytes(it) } ?: "Unlimited"} · Total Allowance: ${pol?.dataQuotaMb?.let { "${it}MB" } ?: "Unlimited"} · ${pol?.timeLimitMinutes?.let { "${it}m" } ?: "Unlimited"}",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.primary,
             )

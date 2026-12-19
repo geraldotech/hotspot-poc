@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -11,42 +11,43 @@
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <div class="logo">⌁</div>
+      <div class="logo" aria-hidden="true">GH</div>
       <div>
         <strong>Galaxy Hotspot</strong>
-        <small id="brandVersion">CONTROL CENTER v0.10</small>
+        <small id="brandVersion">CONTROL CENTER v0.13</small>
       </div>
     </div>
-    <nav class="nav" aria-label="Navegação">
-      <button class="active" data-route="#home" data-view="home">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-        <span>Visão geral</span>
+
+    <nav class="nav" aria-label="Primary navigation">
+      <button class="active" data-route="#home" data-view="home" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>Overview</span>
       </button>
-      <button data-route="#clients" data-view="clients">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></svg>
-        <span>Dispositivos</span>
+      <button data-route="#clients" data-view="clients" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M11 18h2"/></svg>
+        <span>Clients</span>
       </button>
-      <button data-route="#reports" data-view="reports">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
-        <span>Relatórios</span>
+      <button data-route="#reports" data-view="reports" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-7M22 19H2"/></svg>
+        <span>Reports</span>
       </button>
-      <button data-route="#server" data-view="server">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>
-        <span>Servidor</span>
+      <button data-route="#server" data-view="server" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01"/></svg>
+        <span>Server</span>
       </button>
-      <button data-route="#settings" data-view="settings">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.03.03-2.12 2.12-.03-.03A1.7 1.7 0 0 0 15.75 19l-.3.13V22h-3v-2.87L12 19a1.7 1.7 0 0 0-1.87.34l-.03.03-2.12-2.12.03-.03A1.7 1.7 0 0 0 8 15.35L7.87 15H5v-3h2.87L8 11.65a1.7 1.7 0 0 0-.34-1.87l-.03-.03 2.12-2.12.03.03A1.7 1.7 0 0 0 11.65 8L12 7.87V5h3v2.87l.35.13a1.7 1.7 0 0 0 1.87-.34l.03-.03 2.12 2.12-.03.03A1.7 1.7 0 0 0 19 11.65l.13.35H22v3h-2.87z" transform="translate(-1.5,-1.5) scale(1.12)"/></svg>
-        <span>Ajustes</span>
-      </button>
-      <button data-route="#about" data-view="about">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-        <span>Sobre</span>
+      <button data-route="#settings" data-view="settings" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.03.03-2.12 2.12-.03-.03A1.7 1.7 0 0 0 15.75 19l-.3.13V22h-3v-2.87L12 19a1.7 1.7 0 0 0-1.87.34l-.03.03-2.12-2.12.03-.03A1.7 1.7 0 0 0 8 15.35L7.87 15H5v-3h2.87L8 11.65a1.7 1.7 0 0 0-.34-1.87l-.03-.03 2.12-2.12.03.03A1.7 1.7 0 0 0 11.65 8L12 7.87V5h3v2.87l.35.13a1.7 1.7 0 0 0 1.87-.34l.03-.03 2.12 2.12-.03.03A1.7 1.7 0 0 0 19 11.65l.13.35H22v3h-2.87z" transform="translate(-1.5,-1.5) scale(1.12)"/></svg>
+        <span>Settings</span>
       </button>
     </nav>
+
     <div class="sidefooter">
-      <small>ORIGEM MESMO SERVIDOR</small>
+      <div class="side-status">
+        <i class="dot" id="statusDot"></i>
+        <span id="connectionStatus">Checking session...</span>
+      </div>
       <strong id="sideHost">—</strong>
-      <small id="sideConn">Verificando sessão...</small>
+      <small id="sideConn">Same-origin local session</small>
     </div>
   </aside>
 
@@ -54,272 +55,382 @@
     <header class="topbar">
       <div>
         <div class="eyebrow">GALAXY HOTSPOT MANAGER</div>
-        <h1 id="pageTitle">Visão geral</h1>
+        <h1 id="pageTitle">Overview</h1>
       </div>
       <div class="top-actions">
-        <div class="status-pill">
-          <i class="dot" id="statusDot"></i>
-          <span id="connectionStatus">Verificando sessão...</span>
-        </div>
-        <button class="button" id="refreshBtn">↻ Atualizar</button>
+        <span class="chip info hidden" id="schedulePrecisionTopChip">Inexact schedule</span>
+        <button class="button secondary" id="refreshBtn" type="button">↻ Refresh</button>
       </div>
     </header>
 
-    <!-- Local Browser Authorization Gate (Option A: App Pairing / Option B: Master Password) -->
+    <!-- Local Browser Authorization Gate -->
     <section id="pairingGate" class="panel pairing-card hidden" aria-live="polite">
       <div class="pairing-head">
         <div>
-          <span class="eyebrow">AUTORIZAÇÃO DO NAVEGADOR</span>
+          <span class="eyebrow">BROWSER AUTHORIZATION</span>
           <h2>Authorize this browser in Galaxy Hotspot Manager.</h2>
           <p>
-            Estar conectado ao Wi-Fi do hotspot não concede acesso administrativo automaticamente.
-            Escolha abaixo: solicite a aprovação por código de 6 dígitos no aplicativo <strong>Galaxy Hotspot Manager</strong> ou entre com a senha mestre configurada no aparelho.
+            Connecting to the hotspot Wi-Fi does not grant administrative control automatically.
+            Pair this browser using a 6-digit approval code inside the Android app, or sign in with your configured administrator master password.
           </p>
         </div>
-        <span class="chip warn" id="pairingStatusChip">Não autenticado</span>
+        <span class="chip warn" id="pairingStatusChip">Unauthenticated</span>
       </div>
 
       <div class="auth-options-grid">
         <div class="auth-option-card">
-          <div class="eyebrow">OPÇÃO A · APROVAÇÃO NO APP</div>
-          <h3>Pareamento por código de 6 dígitos</h3>
+          <div class="eyebrow">OPTION A · APP APPROVAL</div>
+          <h3>6-Digit Pairing Code</h3>
           <div id="pairRequestForm" class="pairing-form">
             <div class="field">
-              <label for="browserLabelInput">Identificação deste navegador</label>
-              <input id="browserLabelInput" type="text" maxlength="48" placeholder="Ex.: Chrome · Notebook">
-              <div class="help">Aparecerá na aba Server do aplicativo para aprovar ou revogar depois.</div>
+              <label for="browserLabelInput">Browser label</label>
+              <input id="browserLabelInput" type="text" maxlength="48" placeholder="e.g. Chrome · Laptop">
+              <div class="help">Shown in the Server tab on the host phone for approval or revocation.</div>
             </div>
-            <button class="button primary" id="pairRequestBtn">Solicitar aprovação no aplicativo</button>
+            <button class="button primary" id="pairRequestBtn" type="button">Request approval</button>
           </div>
 
           <div id="pairPendingBox" class="pair-code-panel hidden">
             <div>
-              <div class="eyebrow">CONFIRME NO APLICATIVO (ABA SERVER)</div>
+              <div class="eyebrow">APPROVE IN ANDROID APP (SERVER TAB)</div>
               <div class="pair-code-value" id="pairCodeValue">000000</div>
-              <div class="note" id="pairTimerText">Aguardando aprovação...</div>
+              <div class="note" id="pairTimerText">Waiting for approval...</div>
             </div>
             <div class="row">
-              <button class="button" id="pairCancelBtn">Cancelar pedido</button>
+              <button class="button secondary" id="pairCancelBtn" type="button">Cancel</button>
             </div>
           </div>
         </div>
 
         <div class="auth-option-card">
-          <div class="eyebrow">OPÇÃO B · SENHA MESTRE</div>
-          <h3>Login com senha de administrador</h3>
+          <div class="eyebrow">OPTION B · MASTER PASSWORD</div>
+          <h3>Administrator Password Login</h3>
           <div id="masterPasswordSection" class="hidden">
             <div class="pairing-form">
               <div class="field">
-                <label for="masterPasswordInput">Senha mestre de administrador</label>
-                <input id="masterPasswordInput" type="password" autocomplete="current-password" placeholder="Digite a senha mestre configurada no app">
-                <div class="help" id="masterPasswordHint">Verificação com PBKDF2-HMAC-SHA256 e proteção contra tentativas repetidas.</div>
+                <label for="masterPasswordInput">Administrator master password</label>
+                <input id="masterPasswordInput" type="password" autocomplete="current-password" placeholder="Enter configured password">
+                <div class="help" id="masterPasswordHint">PBKDF2-HMAC-SHA256 verification with brute-force lockout protection.</div>
               </div>
-              <button class="button primary" id="masterPasswordLoginBtn">Entrar com senha</button>
+              <button class="button primary" id="masterPasswordLoginBtn" type="button">Sign in</button>
             </div>
             <p class="note text-red hidden" id="masterPasswordLockoutNote"></p>
           </div>
           <p class="note" id="masterPasswordNotConfiguredNote">
-            Nenhuma senha mestre foi configurada na aba <strong>Server</strong> do aplicativo Android. Defina uma senha lá caso deseje entrar sem aprovação manual de código.
+            No master password is set. Configure one in the Server tab of the Android app to enable password login.
           </p>
         </div>
       </div>
 
       <div class="security-callout">
-        <strong>Aviso de transporte HTTP local:</strong> este painel usa sessão automática por cookie
-        <code>HttpOnly; SameSite=Strict</code> + cabeçalho anti-CSRF <code>X-CSRF-Token</code> sobre HTTP local na sub-rede do hotspot.
-        Não há criptografia TLS nesta porta; use apenas em sua rede confiável e revogue sessões na aba Server quando terminar.
+        <strong>Local HTTP notice:</strong> Authentication uses <code>HttpOnly; SameSite=Strict</code> session cookies paired with an in-memory <code>X-CSRF-Token</code>. HTTP on this local port has no TLS encryption; only use on trusted hotspot networks and revoke unused sessions in Server.
       </div>
     </section>
 
+    <!-- Overview (#home) -->
     <section id="home" class="view active">
-      <p id="connectionDetail" class="note" role="status">Verificando autenticação local automática...</p>
+      <p id="connectionDetail" class="note subtle-status" role="status">Checking automatic local session...</p>
 
-      <div class="panel hero">
+      <div id="homeShizukuAlert" class="alert-banner warn hidden" role="alert">
         <div>
-          <span class="eyebrow">SEU HOTSPOT EM TEMPO REAL</span>
-          <h2 id="heroTitle">Aguardando sessão aprovada</h2>
-          <p id="heroSub">Sessão automática via mesma origem (/api/v1) sem digitar tokens no navegador.</p>
+          <strong id="homeShizukuAlertTitle">Shizuku privileged bridge unavailable</strong>
+          <small id="homeShizukuAlertDesc">Native Pause Sharing calls require UserService UID 2000. Inspect diagnostics in Server.</small>
         </div>
-        <div class="hero-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8.5 16a6 6 0 0 1 7 0"/><circle cx="12" cy="20" r="1.3" fill="currentColor" stroke="none"/></svg>
+        <button class="button small secondary" data-jump="#server" type="button">Open Server</button>
+      </div>
+
+      <div id="homeAttentionBanner" class="alert-banner info hidden">
+        <div>
+          <strong id="homeAttentionTitle">Devices needing attention</strong>
+          <small id="homeAttentionDesc">—</small>
+        </div>
+        <button class="button small secondary" id="jumpAttentionBtn" type="button">Review clients</button>
+      </div>
+
+      <div class="panel hero-bar">
+        <div class="hero-main">
+          <span class="eyebrow">HOST HOTSPOT</span>
+          <h2 id="heroTitle">Waiting for authorized session</h2>
+          <p id="heroSub">Same-origin console via /api/v1</p>
+        </div>
+        <div class="hero-meta">
+          <span class="chip info" id="heroHotspotChip">—</span>
+          <span class="chip" id="heroNextScheduleChip">No upcoming schedule</span>
         </div>
       </div>
 
-      <div class="metrics">
-        <div class="panel metric">
-          <div class="label">Dispositivos online</div>
+      <div class="metrics metrics-4">
+        <div class="panel metric metric-clickable" data-jump="#clients" role="button" tabindex="0">
+          <div class="label">Connected devices</div>
           <div class="value" id="metricClients">—</div>
-          <div class="hint">Conectados ao hotspot</div>
+          <div class="hint" id="metricClientsHint">Active associations</div>
         </div>
         <div class="panel metric">
-          <div class="label">Consumo no ciclo</div>
-          <div class="value" id="metricUsage">—</div>
-          <div class="hint">Soma por cliente</div>
-        </div>
-        <div class="panel metric">
-          <div class="label">Origem da internet</div>
+          <div class="label">Upstream network</div>
           <div class="value smalltext" id="metricUpstream">—</div>
-          <div class="hint">Wi-Fi / Dados móveis</div>
+          <div class="hint">Cellular / Wi-Fi Sharing</div>
         </div>
         <div class="panel metric">
-          <div class="label">Shizuku</div>
-          <div class="value smalltext" id="metricShizuku">—</div>
-          <div class="hint">UserService UID 2000</div>
+          <div class="label">Current cycle usage</div>
+          <div class="value" id="metricUsage">—</div>
+          <div class="hint" id="metricUsageHint">Sum across known clients</div>
+        </div>
+        <div class="panel metric">
+          <div class="label">Access schedules</div>
+          <div class="value smalltext" id="metricSchedules">—</div>
+          <div class="hint" id="metricSchedulesHint">Next transition</div>
         </div>
       </div>
 
       <div class="grid2">
-        <div>
+        <div class="panel">
           <div class="section-head">
             <div>
-              <h2>Dispositivos conectados</h2>
-              <p>Controle individual de Pause Sharing, apelidos e créditos</p>
+              <h2>Clients</h2>
+              <p>Pause Sharing, offline intent &amp; schedule summary</p>
             </div>
-            <button class="button small" data-jump="#clients">Ver todos</button>
+            <button class="button small secondary" data-jump="#clients" type="button">View all</button>
           </div>
           <div class="client-list" id="homeClients">
-            <div class="panel empty">Aguardando sessão aprovada e dados da API.</div>
+            <div class="empty">Waiting for approved session and API telemetry.</div>
           </div>
         </div>
-        <div>
+
+        <div class="panel">
           <div class="section-head">
             <div>
-              <h2>Atividade recente</h2>
-              <p>Eventos operacionais sanitizados</p>
+              <h2>Recent activity</h2>
+              <p>Sanitized policy &amp; schedule events</p>
             </div>
           </div>
-          <div class="panel">
-            <div class="events" id="homeEvents">
-              <div class="empty">Nenhum evento carregado.</div>
-            </div>
+          <div class="events" id="homeEvents">
+            <div class="empty">No events loaded.</div>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Clients (#clients) -->
     <section id="clients" class="view">
       <div class="section-head">
         <div>
-          <h2>Gerenciar dispositivos</h2>
-          <p>Pause, retome, renomeie localmente ou configure política base e créditos</p>
+          <h2>Clients</h2>
+          <p>Known devices persist across disconnects; offline intents survive restarts and reconcile on reconnect.</p>
         </div>
-        <button class="button small" id="clientsRefresh">↻ Sincronizar</button>
+        <button class="button small secondary" id="clientsRefresh" type="button">↻ Sync</button>
       </div>
-      <div class="full-list" id="allClients">
-        <div class="panel empty">Sem dados. Autorize este navegador para carregar os clientes reais.</div>
+
+      <div class="panel toolbar-card">
+        <div class="toolbar-row">
+          <div class="filter-tabs" role="tablist" aria-label="Client filter">
+            <button class="filter-pill active" data-client-filter="all" type="button">All</button>
+            <button class="filter-pill" data-client-filter="online" type="button">Online</button>
+            <button class="filter-pill" data-client-filter="offline" type="button">Offline</button>
+            <button class="filter-pill" data-client-filter="paused" type="button">Paused</button>
+            <button class="filter-pill" data-client-filter="attention" type="button">Needs attention</button>
+          </div>
+          <div class="toolbar-inputs">
+            <input id="clientSearchInput" type="search" placeholder="Search name, MAC, or IP..." aria-label="Search clients">
+            <select id="clientSortSelect" aria-label="Sort clients">
+              <option value="status">Sort: Status</option>
+              <option value="name">Sort: Name</option>
+              <option value="usage">Sort: Cycle usage</option>
+            </select>
+          </div>
+        </div>
       </div>
-      <p class="note">
-        As ações exibem o estado operacional combinado e mantêm separadamente o retorno da API Samsung e o estado nativo observado.
-      </p>
+
+      <div id="allClients" class="mt-16">
+        <div class="panel empty">Authorize this browser to load connected and saved clients.</div>
+      </div>
     </section>
 
+    <!-- Client Detail (#clients/{mac}) -->
     <section id="clientDetail" class="view">
       <div class="section-head">
         <div>
-          <button class="button small" id="backToClientsBtn">← Voltar para Dispositivos</button>
+          <button class="button small secondary" id="backToClientsBtn" type="button">← Back to Clients</button>
         </div>
         <div class="row">
-          <button class="button small" id="detailRefreshBtn">↻ Atualizar cliente</button>
+          <button class="button small secondary" id="detailRefreshBtn" type="button">↻ Refresh device</button>
         </div>
       </div>
       <div id="clientDetailContent">
-        <div class="panel empty">Selecione um dispositivo para ver detalhes, políticas e histórico de 30 dias.</div>
+        <div class="panel empty">Select a device to manage access, schedules, limits, and usage history.</div>
       </div>
     </section>
 
+    <!-- Reports (#reports) -->
     <section id="reports" class="view">
       <div class="section-head">
         <div>
-          <h2>Relatórios de Consumo (30 dias)</h2>
-          <p>Histórico persistente local em SQLite com separação entre Dados Móveis e Wi-Fi Sharing</p>
+          <h2>Usage Reports</h2>
+          <p>Persistent SQLite history distinguishing Cellular and Wi-Fi Sharing traffic windows.</p>
         </div>
-        <button class="button small" id="reportsRefreshBtn">↻ Atualizar relatórios</button>
+        <button class="button small secondary" id="reportsRefreshBtn" type="button">↻ Refresh reports</button>
       </div>
 
       <div class="panel report-controls-card">
         <div class="report-filters-row">
-          <div class="range-pills" role="group" aria-label="Período do relatório">
-            <button class="button small" data-range="7">Últimos 7 dias</button>
-            <button class="button small primary" data-range="30">Últimos 30 dias</button>
-            <button class="button small" data-range="custom">Personalizado</button>
+          <div class="range-pills" role="group" aria-label="Report date window">
+            <button class="button small secondary" data-range="7" type="button">Last 7 days</button>
+            <button class="button small primary" data-range="30" type="button">Last 30 days</button>
+            <button class="button small secondary" data-range="custom" type="button">Custom</button>
           </div>
           <div id="customRangeInputs" class="row hidden">
             <div class="field inline-field">
-              <label for="reportFromInput">De</label>
+              <label for="reportFromInput">From</label>
               <input id="reportFromInput" type="date">
             </div>
             <div class="field inline-field">
-              <label for="reportToInput">Até</label>
+              <label for="reportToInput">To</label>
               <input id="reportToInput" type="date">
             </div>
-            <button class="button small primary" id="applyCustomRangeBtn">Aplicar</button>
+            <button class="button small primary" id="applyCustomRangeBtn" type="button">Apply</button>
           </div>
           <div class="field inline-field report-client-select">
-            <label for="reportClientFilter">Dispositivo</label>
+            <label for="reportClientFilter">Device scope</label>
             <select id="reportClientFilter">
-              <option value="">Todos os dispositivos</option>
+              <option value="">All devices</option>
             </select>
           </div>
         </div>
       </div>
 
       <div id="reportsBody">
-        <div class="panel empty">Aguardando sessão aprovada para consultar relatórios.</div>
+        <div class="panel empty">Authorize this browser to query persistent reports.</div>
       </div>
     </section>
 
+    <!-- Server (#server) -->
     <section id="server" class="view">
       <div class="section-head">
         <div>
-          <h2>Servidor &amp; Sessão do Navegador</h2>
-          <p>Autenticação local por aprovação explícita ou senha mestre</p>
+          <h2>Server, Shizuku &amp; Host</h2>
+          <p>HTTP listeners, browser sessions, Shizuku diagnostics, host battery telemetry, and About</p>
         </div>
       </div>
 
-      <div class="panel setting-card">
+      <div class="panel setting-card" id="serverHostDeviceCard">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Host Device Telemetry</h3>
+            <p>Reported by Android BatteryManager (no invasive permissions; Unavailable if sensor is silent)</p>
+          </div>
+          <button class="button small secondary" id="hostDeviceRefreshBtn" type="button">↻ Refresh battery</button>
+        </div>
+        <div class="metrics metrics-3" style="margin-bottom:0;">
+          <div class="host-kpi">
+            <span class="label">Battery level</span>
+            <strong id="hostBatteryPct">—</strong>
+          </div>
+          <div class="host-kpi">
+            <span class="label">Charging state</span>
+            <strong id="hostChargingState">—</strong>
+          </div>
+          <div class="host-kpi">
+            <span class="label">Battery temperature</span>
+            <strong id="hostBatteryTemp">—</strong>
+          </div>
+        </div>
+        <div class="note" id="hostDeviceNote">Waiting for host device telemetry...</div>
+      </div>
+
+      <div class="panel setting-card mt-16" id="serverShizukuCard">
         <div class="setting-row">
           <div>
-            <strong>Endpoint da API (mesma origem)</strong>
-            <small>Detectado automaticamente sem hardcode de IP no HTML</small>
+            <strong>Shizuku &amp; UserService (UID 2000)</strong>
+            <small id="serverShizukuSub">Waiting for status...</small>
           </div>
-          <span class="chip off" id="serverBadge">Não autenticado</span>
+          <span class="chip" id="serverShizukuBadge">—</span>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Binder / Permission / Attribution</strong>
+            <small id="serverShizukuDetail">—</small>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Native Pause Sharing actuator</strong>
+            <small id="serverNativePauseDetail">—</small>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Android 14 Schedule Timing</strong>
+            <small id="serverSchedulePrecisionDetail">Evaluating exact alarm grant...</small>
+          </div>
+          <span class="chip info" id="serverSchedulePrecisionChip">—</span>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <div class="setting-row">
+          <div>
+            <strong>Same-origin API base</strong>
+            <small>Resolved dynamically without hardcoded IPs</small>
+          </div>
+          <span class="chip off" id="serverBadge">Unauthenticated</span>
         </div>
         <div class="tinycode" id="baseUrlText">/api/v1</div>
 
         <div class="setting-row">
           <div>
-            <strong>Sessão deste navegador</strong>
-            <small id="sessionDetailText">Nenhuma sessão aprovada ativa neste navegador.</small>
+            <strong>Current browser session</strong>
+            <small id="sessionDetailText">No active approved browser session.</small>
           </div>
           <span class="chip warn" id="sessionTtlChip">—</span>
         </div>
 
         <div class="setting-row">
           <div>
-            <strong>Senha mestre do servidor</strong>
-            <small id="serverMasterPasswordStatus">Consultando status...</small>
+            <strong>Master password</strong>
+            <small id="serverMasterPasswordStatus">Checking status...</small>
           </div>
           <span class="chip" id="serverMasterPasswordChip">—</span>
         </div>
 
         <div class="setting-row">
           <div>
-            <strong>Modo &amp; endereço efetivo (IPv4)</strong>
-            <small id="bindModeValue">Aguardando sessão aprovada...</small>
+            <strong>Bind mode &amp; active socket</strong>
+            <small id="bindModeValue">Waiting for session...</small>
           </div>
           <span class="chip" id="effectiveBindValue">—</span>
         </div>
 
         <div class="setting-row">
           <div>
-            <strong>Listeners ativos</strong>
+            <strong>Session persistence</strong>
+            <small id="sessionPersistenceValue">Checking storage...</small>
+          </div>
+          <span class="chip" id="sessionPersistenceChip">—</span>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Bound listeners</strong>
             <small id="activeListenersValue">—</small>
           </div>
         </div>
 
         <div class="setting-row">
           <div>
-            <strong>URLs de acesso detectadas</strong>
+            <strong>Selected interface addresses</strong>
+            <small id="selectedInterfacesValue">—</small>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Per-listener outcomes</strong>
+            <small id="listenerOutcomesValue">—</small>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Reachable URLs</strong>
             <small id="accessUrlsValue">—</small>
           </div>
         </div>
@@ -327,45 +438,86 @@
         <div class="note" id="tailscaleStatusNoteValue">Tailscale / VPN: —</div>
 
         <div class="row">
-          <button class="button primary" id="recheckSessionBtn">Verificar sessão</button>
-          <button class="button danger" id="logoutBtn" disabled>Encerrar sessão (Logout)</button>
+          <button class="button primary" id="recheckSessionBtn" type="button">Verify session</button>
+          <button class="button danger" id="logoutBtn" type="button" disabled>Sign out</button>
         </div>
 
         <div class="divider"></div>
         <div class="note">
-          Este painel não armazena nem solicita Bearer tokens no navegador. Ao autorizar este navegador no aplicativo Galaxy Hotspot Manager, o servidor emite um cookie de sessão curto (<code>HttpOnly</code>, <code>SameSite=Strict</code>) e um token anti-CSRF mantido apenas na memória desta aba.
-          Como a interface local usa <code>http://</code>, o atributo <code>Secure</code> não pode ser aplicado em HTTP simples; mantenha o servidor restrito ao modo desejado (<code>HOTSPOT_ONLY</code>, <code>LOCALHOST_ONLY</code>, <code>CUSTOM_ADDRESS</code> ou <code>ALL_IPV4_INTERFACES</code>) e revogue sessões antigas na aba Server do aplicativo.
+          Bearer tokens are never embedded or exposed in HTML/JS. Browser authentication uses <code>HttpOnly; SameSite=Strict</code> session cookies plus in-memory <code>X-CSRF-Token</code>.
         </div>
       </div>
 
-      <div class="panel setting-card mt-20">
-        <h3>Automação externa / cURL (Bearer Token)</h3>
+      <div class="panel setting-card mt-16">
+        <h3>External Automation / cURL (Bearer Token)</h3>
         <p class="note">
-          Scripts e automações cURL continuam usando o Bearer token (Keystore AES-256-GCM) visível apenas na aba Server do aplicativo Android.
+          Automated scripts continue using the Keystore-backed Bearer token displayed in the Android Server tab.
         </p>
         <div class="tinycode" id="curlText"></div>
         <div>
-          <button class="button small" id="copyCurl">Copiar comando cURL</button>
+          <button class="button small secondary" id="copyCurl" type="button">Copy cURL command</button>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16" id="serverAboutCard">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>About Application</h3>
+            <p>Version, Android SDK runtime, and open-source notices</p>
+          </div>
+          <div class="row">
+            <button class="button small secondary" id="serverAboutRefreshBtn" type="button">↻ Refresh</button>
+            <button class="button small secondary" data-jump="#server/about" type="button">Dedicated About page</button>
+          </div>
+        </div>
+        <div id="serverAboutContent">
+          <div class="empty">Authorize this browser to load version info via /api/v1/about.</div>
         </div>
       </div>
     </section>
 
+    <!-- Settings (#settings) -->
     <section id="settings" class="view">
       <div class="section-head">
         <div>
-          <h2>Configurações do Painel</h2>
-          <p>Preferências locais de exibição e garantias de integridade</p>
+          <h2>Settings</h2>
+          <p>DNS, domain filtering, quota enforcement mode, and browser preferences</p>
         </div>
       </div>
-      <div class="panel setting-card">
+
+      <div class="panel setting-card" id="settingsDnsDomainCard">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>DNS &amp; Global Domain Blocking</h3>
+            <p>Shared with Android settings. Experimental backends require real-device verification and must not replace Samsung Pause Sharing.</p>
+          </div>
+          <span class="chip" id="settingsDnsEnfChip">—</span>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Configured DNS</strong>
+            <small id="settingsDnsSummary">—</small>
+          </div>
+          <button class="button small primary" data-jump="#dns" type="button">Configure DNS →</button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Domain Blocking Rules</strong>
+            <small id="settingsDomainSummary">—</small>
+          </div>
+          <button class="button small primary" data-jump="#domains" type="button">Manage Rules →</button>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
         <div class="field compact-field">
-          <label for="timeoutInput">Timeout das requisições (segundos)</label>
+          <label for="timeoutInput">Request timeout (seconds)</label>
           <input id="timeoutInput" type="number" min="2" max="60" value="8">
         </div>
         <div class="setting-row">
           <div>
-            <strong>Atualização automática</strong>
-            <small>Consultar status e dispositivos a cada 10 segundos quando autenticado</small>
+            <strong>Auto-refresh</strong>
+            <small>Poll status and clients every 10 seconds while tab is visible</small>
           </div>
           <label class="switch">
             <input type="checkbox" id="autoRefresh" checked>
@@ -374,31 +526,291 @@
         </div>
         <div class="setting-row">
           <div>
-            <strong>Proteção contra sucesso falso</strong>
-            <small>Separar chamada da API Samsung vs estado nativo observado</small>
+            <strong>Strict native observation</strong>
+            <small>Never treat offline disconnects or void API calls as confirmed enforcement</small>
           </div>
-          <span class="chip">Sempre ativa</span>
+          <span class="chip">Always active</span>
         </div>
         <div class="setting-row">
           <div>
-            <strong>Proteção CSRF &amp; CORS restritivo</strong>
-            <small>Mutações por cookie exigem cabeçalho X-CSRF-Token e mesma origem</small>
+            <strong>CSRF &amp; strict CORS policy</strong>
+            <small>Cookie mutations require same-origin + X-CSRF-Token</small>
           </div>
-          <span class="chip">Ativa</span>
+          <span class="chip">Active</span>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16" id="enforcementModeCard">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Limit Enforcement Mode</h3>
+            <p>Select AUTO, Samsung Native (Scope B), or App-Managed via Pause Sharing</p>
+          </div>
+          <span class="chip" id="enforcementConfiguredChip">AUTO</span>
+        </div>
+        <div class="row">
+          <div class="field inline-field">
+            <label for="enforcementModeSelect">Configured mode</label>
+            <select id="enforcementModeSelect">
+              <option value="AUTO">AUTO (Recommended)</option>
+              <option value="SAMSUNG_NATIVE">SAMSUNG_NATIVE</option>
+              <option value="APP_MANAGED">APP_MANAGED</option>
+            </select>
+          </div>
+          <button class="button primary" id="saveEnforcementModeBtn" type="button">Apply mode</button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>Effective Data Mode</strong>
+            <small id="effectiveDataModeValue">—</small>
+          </div>
+          <div>
+            <strong>Effective Time Mode</strong>
+            <small id="effectiveTimeModeValue">—</small>
+          </div>
+        </div>
+        <div class="note" id="enforcementReasonText">Waiting for API status...</div>
+      </div>
+    </section>
+
+    <!-- DNS Configuration Sub-view (#dns) -->
+    <section id="dns" class="view">
+      <div class="section-head">
+        <div class="row">
+          <button class="button small secondary" data-jump="#settings" type="button">← Settings</button>
+          <button class="button small primary" data-jump="#dns" type="button">DNS</button>
+          <button class="button small secondary" data-jump="#domains" type="button">Domain Blocking</button>
+        </div>
+        <button class="button small secondary" id="dnsRefreshBtn" type="button">↻ Refresh DNS</button>
+      </div>
+
+      <div class="security-callout" style="margin-top:0;margin-bottom:16px;">
+        <strong>Validation notice:</strong> DNS propagation onto downstream Samsung hotspot clients depends on measured Samsung native or Test TUN capabilities and has not been validated across all firmware modes on device yet.
+      </div>
+
+      <div id="dnsStatusCard" class="panel setting-card">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>DNS State &amp; Effective Backend</h3>
+            <p id="dnsEngineSummaryText">Loading...</p>
+          </div>
+          <span class="chip" id="dnsStateBadge">Not enforced</span>
+        </div>
+        <div class="metrics metrics-3" style="margin-bottom:0;">
+          <div class="host-kpi">
+            <span class="label">Configured DNS</span>
+            <strong id="dnsConfiguredSummary">—</strong>
+          </div>
+          <div class="host-kpi">
+            <span class="label">Effective Engine</span>
+            <strong id="dnsEffectiveEngine">—</strong>
+          </div>
+          <div class="host-kpi">
+            <span class="label">Upstream / Last Check</span>
+            <strong id="dnsTransportAndCheck">—</strong>
+          </div>
+        </div>
+        <div class="note" id="dnsLimitationsList"></div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <h3>Select DNS Preset</h3>
+        <div id="dnsPresetGrid" class="dns-preset-grid"></div>
+
+        <div id="dnsCustomFields" class="form-grid hidden">
+          <div class="field">
+            <label for="dnsCustomPrimaryV4">Primary IPv4 *</label>
+            <input id="dnsCustomPrimaryV4" type="text" placeholder="e.g. 1.1.1.1">
+          </div>
+          <div class="field">
+            <label for="dnsCustomSecondaryV4">Secondary IPv4 (optional)</label>
+            <input id="dnsCustomSecondaryV4" type="text" placeholder="e.g. 1.0.0.1">
+          </div>
+          <div class="field">
+            <label for="dnsCustomPrimaryV6">Primary IPv6 (optional)</label>
+            <input id="dnsCustomPrimaryV6" type="text" placeholder="e.g. 2606:4700:4700::1111">
+          </div>
+          <div class="field">
+            <label for="dnsCustomSecondaryV6">Secondary IPv6 (optional)</label>
+            <input id="dnsCustomSecondaryV6" type="text" placeholder="e.g. 2606:4700:4700::1001">
+          </div>
+        </div>
+        <p class="note text-red hidden" id="dnsValidationError"></p>
+
+        <div class="row">
+          <button class="button primary" id="dnsSaveBtn" type="button">Save DNS config</button>
+          <button class="button secondary" id="dnsRestoreBtn" type="button">Restore System DNS</button>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>DNS Test &amp; Capability Probe</h3>
+            <p>Distinguishes host resolver queries from hotspot client DNS paths</p>
+          </div>
+          <button class="button small secondary" id="dnsProbeCapBtn" type="button">Probe capabilities</button>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="dnsTestTargetSelect">Test target</label>
+            <select id="dnsTestTargetSelect">
+              <option value="HOST_RESOLVER">Host Device Resolver (HOST_RESOLVER)</option>
+              <option value="HOTSPOT_CLIENT_DNS">Hotspot Client DNS Check (HOTSPOT_CLIENT_DNS)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dnsTestHostnameInput">Hostname</label>
+            <input id="dnsTestHostnameInput" type="text" value="example.com" placeholder="example.com">
+          </div>
+        </div>
+        <div class="row">
+          <button class="button primary" id="dnsRunTestBtn" type="button">Run DNS Test</button>
+        </div>
+        <div id="dnsTestResultBox" class="tinycode hidden"></div>
+        <div id="dnsCapabilityBox" class="note">Run capability probe to inspect Samsung DNS methods and Test TUN / Tailscale coexistence.</div>
+      </div>
+    </section>
+
+    <!-- Domain Blocking Sub-view (#domains) -->
+    <section id="domains" class="view">
+      <div class="section-head">
+        <div class="row">
+          <button class="button small secondary" data-jump="#settings" type="button">← Settings</button>
+          <button class="button small secondary" data-jump="#dns" type="button">DNS</button>
+          <button class="button small primary" data-jump="#domains" type="button">Domain Blocking</button>
+        </div>
+        <button class="button small secondary" id="domainsRefreshBtn" type="button">↻ Refresh rules</button>
+      </div>
+
+      <div class="security-callout" style="margin-top:0;margin-bottom:16px;">
+        <strong>Honest filtering limitations:</strong> Domain rules inspect plaintext DNS UDP/TCP (port 53), TLS SNI, and HTTP Host headers only when an active engine is verified on device. DoH, DoT, QUIC/ECH, direct IP traffic, or client VPNs bypass filtering. No MITM or CA certificates are installed.
+      </div>
+
+      <div class="panel setting-card">
+        <div class="setting-row">
+          <div>
+            <strong>Global domain blocking</strong>
+            <small id="domainRulesCountSub">0 active of 0 rules</small>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="domainGlobalSwitch">
+            <span></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>Backend &amp; enforcement status</strong>
+            <small id="domainEnforcementDetail">—</small>
+          </div>
+          <span class="chip" id="domainEnforcementChip">Not enforced</span>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="domainEnfModeSelect">Enforcement backend</label>
+            <select id="domainEnfModeSelect">
+              <option value="CONFIG_ONLY">Config Only (Rules saved / Not enforced)</option>
+              <option value="AUTO">Auto (Verified least invasive)</option>
+              <option value="SAMSUNG_NATIVE_DNS">Samsung Native DNS (Probe)</option>
+              <option value="TEST_TUN_SHIZZY_PORT">Test Network TUN (Experimental)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Test TUN consent</label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="domainTestTunOptIn">
+              <span>Authorize experimental hotspot tethering test with automatic rollback</span>
+            </label>
+          </div>
+        </div>
+        <div class="row">
+          <button class="button primary" id="domainStartEnfBtn" type="button">Start filtering</button>
+          <button class="button danger" id="domainStopEnfBtn" type="button">Stop filtering</button>
+          <span class="note" id="domainCountersText"></span>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <h3>Add Domain Rule</h3>
+        <div class="form-grid">
+          <div class="field">
+            <label for="newRuleDomainInput">Domain (e.g. example.com or *.example.com)</label>
+            <input id="newRuleDomainInput" type="text" placeholder="example.com">
+          </div>
+          <div class="field">
+            <label for="newRuleMatchSelect">Match mode</label>
+            <select id="newRuleMatchSelect">
+              <option value="INCLUDE_SUBDOMAINS">Root + Subdomains</option>
+              <option value="EXACT_HOSTNAME">Exact hostname only</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="newRuleScopeSelect">Scope</label>
+            <select id="newRuleScopeSelect">
+              <option value="GLOBAL">Global (all hotspot clients)</option>
+              <option value="CLIENT">Per client (requires target MAC)</option>
+            </select>
+          </div>
+          <div class="field hidden" id="newRuleClientMacField">
+            <label for="newRuleClientMacSelect">Target client (MAC)</label>
+            <select id="newRuleClientMacSelect"></select>
+          </div>
+        </div>
+        <div class="row">
+          <button class="button primary" id="addDomainRuleBtn" type="button">+ Add rule</button>
+          <button class="button small secondary" id="exportDomainRulesBtn" type="button">⬇ Export JSON</button>
+          <button class="button small secondary" id="importDomainRulesBtn" type="button">⬆ Import JSON</button>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Configured Rules (<span id="domainRuleCountBadge">0</span>)</h3>
+            <p>Synchronized between Android app and web dashboard</p>
+          </div>
+        </div>
+        <div id="domainRulesList">
+          <div class="empty">No domain rules configured.</div>
+        </div>
+      </div>
+
+      <div class="panel setting-card mt-16">
+        <div class="section-head" style="margin-bottom:0;">
+          <div>
+            <h3>Domain Event Log (Opt-in)</h3>
+            <p>Redacted normalized domain hits; disabled by default for privacy</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="domainEventLogOptIn">
+            <span></span>
+          </label>
+        </div>
+        <div class="row">
+          <button class="button small secondary" id="refreshDomainEventsBtn" type="button">↻ Refresh events</button>
+          <button class="button small secondary" id="exportDomainEventsBtn" type="button">⬇ Export log</button>
+          <button class="button small danger" id="clearDomainEventsBtn" type="button">Clear log</button>
+        </div>
+        <div id="domainEventsList" class="events">
+          <div class="empty">Event logging disabled or empty.</div>
         </div>
       </div>
     </section>
 
+    <!-- About Sub-view (#server/about) -->
     <section id="about" class="view">
       <div class="section-head">
         <div>
-          <h2>Sobre o Aplicativo</h2>
-          <p>Versão sincronizada com o aplicativo Android e metadados de runtime</p>
+          <button class="button small secondary" data-jump="#server" type="button">← Back to Server</button>
+          <h2 style="margin-top:8px;">About Galaxy Hotspot Manager</h2>
+          <p>Synchronized app version, runtime SDK, and open-source notices</p>
         </div>
-        <button class="button small" id="aboutRefreshBtn">↻ Atualizar</button>
+        <button class="button small secondary" id="aboutRefreshBtn" type="button">↻ Refresh</button>
       </div>
       <div id="aboutContent">
-        <div class="panel empty">Autorize este navegador para carregar os detalhes de versão via /api/v1/about.</div>
+        <div class="panel empty">Authorize this browser to load version info via /api/v1/about.</div>
       </div>
     </section>
   </main>
@@ -406,18 +818,21 @@
 
 <div id="overlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
   <div class="modal">
-    <h3 id="modalTitle">Gerenciar dispositivo</h3>
+    <div class="modal-head">
+      <h3 id="modalTitle">Manage Device</h3>
+      <button class="icon-close" id="closeModalIconBtn" type="button" aria-label="Close modal">✕</button>
+    </div>
     <p id="modalDesc"></p>
     <div id="modalFields" class="form-grid"></div>
     <div id="modalExtra" class="modal-extra"></div>
     <div class="modal-actions">
-      <button class="button" id="cancelModal">Cancelar</button>
-      <button class="button primary" id="confirmModal">Aplicar</button>
+      <button class="button secondary" id="cancelModal" type="button">Cancel</button>
+      <button class="button primary" id="confirmModal" type="button">Apply</button>
     </div>
   </div>
 </div>
 
-<div id="toast" class="toast" role="status"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="/app.js" defer></script>
 </body>
 </html>

@@ -52,6 +52,7 @@ class HotspotControlService : Service() {
         val bindMode = RestBindMode.entries.firstOrNull { it.name == bindModeName } ?: RestBindMode.HOTSPOT_ONLY
         val selectedIface = intent.getStringExtra(EXTRA_SELECTED_IFACE)
         val customBindIp = intent.getStringExtra(EXTRA_CUSTOM_BIND_IP)
+        val selectedAddrs = intent.getStringArrayListExtra(EXTRA_SELECTED_IFACE_ADDRS).orEmpty()
 
         val container = (applicationContext as? HotspotApplication)?.container
         val currentServerState = container?.restServer?.state?.value
@@ -70,7 +71,7 @@ class HotspotControlService : Service() {
           serviceScope.launch {
             container.tokenManager.ensureTokenInitialized()
             container.restServer.updateTokenMetadata(container.tokenManager.getMetadata())
-            val started = container.restServer.start(port, bindMode, selectedIface, customBindIp)
+            val started = container.restServer.start(port, bindMode, selectedIface, customBindIp, selectedAddrs)
             if (started) {
               val state = container.restServer.state.value
               container.restServer.updateForegroundFlag(active = true, missingNotifPerm = false)
@@ -192,6 +193,7 @@ class HotspotControlService : Service() {
     const val EXTRA_PORT = "extra_port"
     const val EXTRA_BIND_MODE = "extra_bind_mode"
     const val EXTRA_SELECTED_IFACE = "extra_selected_iface"
+    const val EXTRA_SELECTED_IFACE_ADDRS = "extra_selected_iface_addrs"
     const val EXTRA_CUSTOM_BIND_IP = "extra_custom_bind_ip"
   }
 }

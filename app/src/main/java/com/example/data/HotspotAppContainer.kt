@@ -8,6 +8,8 @@ import androidx.core.content.ContextCompat
 import com.example.logging.StructuredDiagnosticLogger
 import com.example.model.RestBindMode
 import com.example.reporting.UsageReportRepository
+import com.example.schedule.AccessScheduleManager
+import com.example.schedule.ScheduleStore
 import com.example.security.MasterPasswordManager
 import com.example.security.RateLimiter
 import com.example.security.ServerTokenManager
@@ -28,6 +30,8 @@ class HotspotAppContainer(context: Context) {
   val logger = StructuredDiagnosticLogger()
   val backupStore = ConfigBackupStore(appContext)
   val policyStore = ClientPolicyStore(appContext)
+  val scheduleStore = ScheduleStore(appContext)
+  val accessScheduleManager = AccessScheduleManager(appContext)
   val tokenManager = ServerTokenManager(appContext)
   val browserSessionManager = com.example.security.BrowserSessionManager(appContext)
   val masterPasswordManager = MasterPasswordManager(appContext)
@@ -50,6 +54,8 @@ class HotspotAppContainer(context: Context) {
       onRequestStopForegroundServer = ::stopRestServerWithForegroundService,
       usageReportRepository = usageReportRepository,
       masterPasswordManager = masterPasswordManager,
+      scheduleStore = scheduleStore,
+      accessScheduleManager = accessScheduleManager,
     )
   }
 
@@ -91,12 +97,14 @@ class HotspotAppContainer(context: Context) {
     bindMode: RestBindMode,
     selectedInterfaceName: String?,
     customBindIp: String?,
+    selectedInterfaceAddresses: List<String>,
   ): Boolean {
     tokenManager.ensureTokenInitialized()
     restServer.updateTokenMetadata(tokenManager.getMetadata())
 
     // Bind socket first so failures (port in use, hotspot disabled, invalid IP) report immediately without flashing FGS
-    val started = restServer.start(port, bindMode, selectedInterfaceName, customBindIp)
+    val started =
+      restServer.start(port, bindMode, selectedInterfaceName, customBindIp, selectedInterfaceAddresses)
     if (!started) {
       return false
     }
@@ -107,6 +115,10 @@ class HotspotAppContainer(context: Context) {
         putExtra(HotspotControlService.EXTRA_PORT, port)
         putExtra(HotspotControlService.EXTRA_BIND_MODE, bindMode.name)
         putExtra(HotspotControlService.EXTRA_SELECTED_IFACE, selectedInterfaceName)
+        putStringArrayListExtra(
+          HotspotControlService.EXTRA_SELECTED_IFACE_ADDRS,
+          ArrayList(selectedInterfaceAddresses),
+        )
         putExtra(HotspotControlService.EXTRA_CUSTOM_BIND_IP, customBindIp)
       }
 

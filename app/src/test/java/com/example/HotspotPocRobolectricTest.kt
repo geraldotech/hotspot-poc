@@ -24,6 +24,7 @@ import com.example.model.CapabilityStatus
 import com.example.model.ClientPolicyMode
 import com.example.model.ClientPolicyRecord
 import com.example.model.DesiredAccess
+import com.example.model.EnforcementVerdict
 import com.example.model.GlobalQuotaState
 import com.example.model.HotspotRuntimeState
 import com.example.model.HotspotUiState
@@ -193,7 +194,7 @@ class HotspotPocRobolectricTest {
       .onNodeWithTag("clients_tab_list")
       .performScrollToNode(hasTestTag("pause_client_aa:bb:cc:dd:ee:01"))
     composeTestRule.onNodeWithTag("pause_client_aa:bb:cc:dd:ee:01").assertIsNotEnabled()
-    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:01").assertIsNotEnabled()
+    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:01").assertDoesNotExist()
 
     // Ensure legacy MAC-ACL primary actions & Allowlist experiment remain absent
     composeTestRule.onNodeWithTag("block_client_aa:bb:cc:dd:ee:01").assertDoesNotExist()
@@ -311,7 +312,7 @@ class HotspotPocRobolectricTest {
       .onNodeWithTag("clients_tab_list")
       .performScrollToNode(hasTestTag("pause_client_aa:bb:cc:dd:ee:01"))
     composeTestRule.onNodeWithTag("pause_client_aa:bb:cc:dd:ee:01").assertIsEnabled()
-    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:01").assertIsEnabled()
+    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:01").assertDoesNotExist()
   }
 
   @Test
@@ -409,8 +410,11 @@ class HotspotPocRobolectricTest {
     }
     composeTestRule.waitForIdle()
 
-    composeTestRule.onNodeWithTag("nav_settings").performClick()
+    composeTestRule.onNodeWithTag("nav_server").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule
+      .onNodeWithTag("server_tab_list")
+      .performScrollToNode(hasTestTag("open_advanced_diagnostics_button"))
     composeTestRule.onNodeWithTag("open_advanced_diagnostics_button").performClick()
     composeTestRule.waitForIdle()
 
@@ -688,7 +692,9 @@ class HotspotPocRobolectricTest {
             observedAtMs = 1000L,
           )
         }
-      assertEquals(PauseObservedState.FAILED, droppedWifi.finalState)
+      assertEquals(PauseObservedState.UNVERIFIED_DISCONNECTED, droppedWifi.finalState)
+      assertEquals(OperationStatus.APPLIED, droppedWifi.operationStatus)
+      assertEquals(EnforcementVerdict.APPLIED_UNVERIFIED, droppedWifi.enforcementVerdict)
       assertFalse(droppedWifi.wifiStayedConnected)
     }
 
@@ -746,8 +752,11 @@ class HotspotPocRobolectricTest {
     }
     composeTestRule.waitForIdle()
 
-    composeTestRule.onNodeWithTag("nav_settings").performClick()
+    composeTestRule.onNodeWithTag("nav_server").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule
+      .onNodeWithTag("server_tab_list")
+      .performScrollToNode(hasTestTag("open_advanced_diagnostics_button"))
     composeTestRule.onNodeWithTag("open_advanced_diagnostics_button").performClick()
     composeTestRule.waitForIdle()
 
@@ -766,7 +775,7 @@ class HotspotPocRobolectricTest {
       .onNodeWithTag("clients_tab_list")
       .performScrollToNode(hasTestTag("pause_client_aa:bb:cc:dd:ee:02"))
     composeTestRule.onNodeWithTag("pause_client_aa:bb:cc:dd:ee:02").performScrollTo().assertIsNotEnabled()
-    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:02").performScrollTo().assertIsNotEnabled()
+    composeTestRule.onNodeWithTag("resume_client_aa:bb:cc:dd:ee:02").assertDoesNotExist()
     composeTestRule.onNodeWithTag("client_pause_status_aa:bb:cc:dd:ee:02").performScrollTo().assertIsDisplayed()
   }
 
@@ -1194,8 +1203,11 @@ class HotspotPocRobolectricTest {
     composeTestRule.waitForIdle()
 
     // Verify Scope C GlobalQuotaCard renders inside Advanced Diagnostics & fires callback
-    composeTestRule.onNodeWithTag("nav_settings").performClick()
+    composeTestRule.onNodeWithTag("nav_server").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule
+      .onNodeWithTag("server_tab_list")
+      .performScrollToNode(hasTestTag("open_advanced_diagnostics_button"))
     composeTestRule.onNodeWithTag("open_advanced_diagnostics_button").performClick()
     composeTestRule.waitForIdle()
 

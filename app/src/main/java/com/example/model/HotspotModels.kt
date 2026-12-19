@@ -1,5 +1,12 @@
 package com.example.model
 
+import com.example.device.HostDeviceDiagnostics
+import com.example.dns.DnsDomainUiState
+import com.example.schedule.ClientScheduleSummary
+import com.example.schedule.SchedulePrecisionMode
+import com.example.schedule.ScheduleTransition
+import com.example.schedule.ScheduleWindow
+
 enum class HotspotRuntimeState(val label: String) {
   RUNNING("Running"),
   STOPPED("Stopped"),
@@ -142,13 +149,44 @@ enum class EnforcementVerdict(val wireName: String, val label: String) {
   UNSUPPORTED("UNSUPPORTED", "Unsupported"),
 }
 
+enum class AssociationState(val wireName: String, val label: String) {
+  ONLINE("ONLINE", "Online"),
+  OFFLINE("OFFLINE", "Offline"),
+  UNKNOWN("UNKNOWN", "Unknown"),
+}
+
+enum class NativeEnforcementState(val wireName: String, val label: String) {
+  CONFIRMED_PAUSED("CONFIRMED_PAUSED", "Confirmed Paused"),
+  CONFIRMED_ACTIVE("CONFIRMED_ACTIVE", "Confirmed Active"),
+  UNVERIFIED("UNVERIFIED", "Unverified"),
+  CALL_FAILED("CALL_FAILED", "Call Failed"),
+  UNSUPPORTED("UNSUPPORTED", "Unsupported"),
+}
+
 enum class ClientOperationalStatus(val wireName: String, val label: String) {
   ACTIVE("ACTIVE", "Active"),
+  PAUSE_REQUESTED("PAUSE_REQUESTED", "Pause Requested"),
+  PAUSE_APPLIED_VERIFIED("PAUSE_APPLIED_VERIFIED", "Paused"),
+  RESUME_REQUESTED("RESUME_REQUESTED", "Resume Requested"),
+  RESUME_APPLIED_VERIFIED("RESUME_APPLIED_VERIFIED", "Active"),
   PAUSED("PAUSED", "Paused"),
-  APPLYING_PAUSE("APPLYING_PAUSE", "Applying Pause"),
-  APPLYING_RESUME("APPLYING_RESUME", "Applying Resume"),
+  APPLYING_PAUSE("APPLYING_PAUSE", "Pause Requested"),
+  APPLYING_RESUME("APPLYING_RESUME", "Resume Requested"),
   UNKNOWN("UNKNOWN", "Unknown"),
-  FAILED("FAILED", "Failed"),
+  FAILED("FAILED", "Unable to verify");
+
+  val isPausedDisplay: Boolean
+    get() = this == PAUSED || this == PAUSE_APPLIED_VERIFIED
+
+  val isActiveDisplay: Boolean
+    get() = this == ACTIVE || this == RESUME_APPLIED_VERIFIED
+
+  val isInFlightRequest: Boolean
+    get() =
+      this == PAUSE_REQUESTED ||
+        this == RESUME_REQUESTED ||
+        this == APPLYING_PAUSE ||
+        this == APPLYING_RESUME
 }
 
 data class PauseLatencyMetrics(
@@ -187,13 +225,94 @@ enum class ClientPolicyMode(val label: String) {
   BLOCKED("Blocked"),
 }
 
+enum class PauseReason(val wireName: String, val label: String) {
+  MANUAL_PAUSE("MANUAL_PAUSE", "Manual Pause"),
+  SCHEDULE("SCHEDULE", "Scheduled Pause"),
+  DATA_QUOTA_EXHAUSTED("DATA_QUOTA_EXHAUSTED", "Quota Exhausted"),
+  TIME_LIMIT_EXPIRED("TIME_LIMIT_EXPIRED", "Time Expired"),
+  ADMIN_HOLD("ADMIN_HOLD", "Admin Hold"),
+}
+
+enum class LimitEnforcementMode(
+  val wireName: String,
+  val label: String,
+  val description: String,
+) {
+  AUTO(
+    "AUTO",
+    "Auto (Recommended)",
+    "Uses verified Samsung native per-client limits on cellular hotspot when supported; otherwise monitors in-app and enforces via Samsung native Pause Sharing.",
+  ),
+  SAMSUNG_NATIVE(
+    "SAMSUNG_NATIVE",
+    "Samsung Native",
+    "Invokes SemWifiManager per-client mobile-data/time limit APIs when supported; falls back safely to Pause Sharing or reports unverified state if unavailable.",
+  ),
+  APP_MANAGED(
+    "APP_MANAGED",
+    "App-Managed (Pause Sharing)",
+    "Tracks per-client usage and timers in-app and enforces via Samsung native Pause Sharing (setWifiApClientDataPaused).",
+  ),
+}
+
+enum class EffectiveEnforcementPath(val wireName: String, val label: String) {
+  SAMSUNG_NATIVE_LIMIT("SAMSUNG_NATIVE_LIMIT", "Samsung Native Limit"),
+  APP_MANAGED_PAUSE_SHARING("APP_MANAGED_PAUSE_SHARING", "App-Managed (Pause Sharing)"),
+  UNVERIFIED_TELEMETRY("UNVERIFIED_TELEMETRY", "Counters Unavailable / Unverified"),
+}
+
+data class LimitEnforcementResolution(
+  val configuredMode: LimitEnforcementMode = LimitEnforcementMode.AUTO,
+  val effectiveDataMode: EffectiveEnforcementPath = EffectiveEnforcementPath.APP_MANAGED_PAUSE_SHARING,
+  val effectiveTimeMode: EffectiveEnforcementPath = EffectiveEnforcementPath.APP_MANAGED_PAUSE_SHARING,
+  val modeSelectionReason: String =
+    "Auto mode selected App-Managed Pause Sharing pending on-device verification of Samsung native limit units.",
+  val nativeDataLimitSupported: Boolean = false,
+  val nativeTimeLimitSupported: Boolean = false,
+  val nativeDataLimitVerified: Boolean = false,
+  val nativeTimeLimitVerified: Boolean = false,
+)
+
+data class EffectiveAccessDecision(
+  val desiredSharing: SharingAuthState,
+  val isPaused: Boolean,
+  val pauseReasons: Set<PauseReason>,
+  val primaryReason: PauseReason?,
+)
+
+fun resolveEffectiveAccessDecision(
+  record: ClientPolicyRecord,
+  explicitPauseReasons: Set<PauseReason>? = null,
+): EffectiveAccessDecision {
+  val reasons = explicitPauseReasons ?: record.effectivePauseReasons
+  val paused = reasons.isNotEmpty()
+  val primary =
+    when {
+      PauseReason.MANUAL_PAUSE in reasons -> PauseReason.MANUAL_PAUSE
+      PauseReason.ADMIN_HOLD in reasons -> PauseReason.ADMIN_HOLD
+      PauseReason.SCHEDULE in reasons -> PauseReason.SCHEDULE
+      PauseReason.DATA_QUOTA_EXHAUSTED in reasons -> PauseReason.DATA_QUOTA_EXHAUSTED
+      PauseReason.TIME_LIMIT_EXPIRED in reasons -> PauseReason.TIME_LIMIT_EXPIRED
+      else -> null
+    }
+  return EffectiveAccessDecision(
+    desiredSharing = if (paused) SharingAuthState.PAUSED else SharingAuthState.ACTIVE,
+    isPaused = paused,
+    pauseReasons = reasons,
+    primaryReason = primary,
+  )
+}
+
 /**
  * Durable per-client policy + additive credit record + monotonic counter-reset safe usage tracking.
  *
  * Semantics of Policy Limits vs Credits:
  * - `policyQuotaMb` & `policyTimeMinutes` represent the baseline absolute policy from `PUT /policy` or UI Policy dialog.
- * - `bonusCreditMb` & `bonusCreditMinutes` represent additive top-up credits from `POST /credits` or `+ Credits`.
- * - Neither overwrites the other; effective total cap = `(policyQuotaMb ?: 0) + bonusCreditMb`.
+ * - `0` or `null` represents UNLIMITED base quota/time. While base quota/time is unlimited, effective access
+ *   remains unlimited even if additive `bonusCreditMb`/`bonusCreditMinutes` remain recorded from an earlier finite policy.
+ * - `bonusCreditMb` & `bonusCreditMinutes` stack additively when finite base caps are configured.
+ * - `pauseReasons` stores independent restriction flags (`MANUAL_PAUSE`, `DATA_QUOTA_EXHAUSTED`,
+ *   `TIME_LIMIT_EXPIRED`, `ADMIN_HOLD`) so credits/resets never clear manual pause and Resume never bypasses active limits.
  */
 data class ClientPolicyRecord(
   val mac: String,
@@ -217,16 +336,49 @@ data class ClientPolicyRecord(
   val expiredReason: String? = null,
   val creditRenewalCount: Int = 0,
   val updatedAtMs: Long = 0L,
+  val pauseReasons: Set<PauseReason> = emptySet(),
+  val lastCounterSource: String? = null,
+  val discontinuityCount: Int = 0,
+  val offlineResumePending: Boolean = false,
+  val lastResumeAttemptMs: Long? = null,
+  val activeScheduleIds: List<String> = emptyList(),
 ) {
+  val effectivePauseReasons: Set<PauseReason>
+    get() {
+      if (pauseReasons.isNotEmpty()) return pauseReasons
+      if (!isExpired && desiredSharing != SharingAuthState.PAUSED) return emptySet()
+      val derived = linkedSetOf<PauseReason>()
+      if (isExpired) {
+        val reasonText = expiredReason.orEmpty()
+        val isTime = desiredReason == "time_expired" || reasonText.contains("Time", ignoreCase = true)
+        val isData =
+          desiredReason == "quota_exhausted" ||
+            reasonText.contains("Data", ignoreCase = true) ||
+            reasonText.contains("Quota", ignoreCase = true)
+        if (isData) derived.add(PauseReason.DATA_QUOTA_EXHAUSTED)
+        if (isTime) derived.add(PauseReason.TIME_LIMIT_EXPIRED)
+        if (!isData && !isTime) derived.add(PauseReason.DATA_QUOTA_EXHAUSTED)
+      }
+      if (desiredSharing == SharingAuthState.PAUSED) {
+        when {
+          desiredReason == "admin_hold" -> derived.add(PauseReason.ADMIN_HOLD)
+          desiredReason.contains("schedule", ignoreCase = true) -> derived.add(PauseReason.SCHEDULE)
+          !isExpired || desiredReason.contains("manual", ignoreCase = true) || desiredReason.contains("rest_pause", ignoreCase = true) ->
+            derived.add(PauseReason.MANUAL_PAUSE)
+        }
+      }
+      return derived
+    }
+
   val timeLimitMinutes: Int?
     get() =
-      if (policyTimeMinutes == null && bonusCreditMinutes <= 0) null
-      else (policyTimeMinutes ?: 0) + bonusCreditMinutes.coerceAtLeast(0)
+      if (policyTimeMinutes == null || policyTimeMinutes <= 0) null
+      else policyTimeMinutes + bonusCreditMinutes.coerceAtLeast(0)
 
   val dataQuotaMb: Long?
     get() =
-      if (policyQuotaMb == null && bonusCreditMb <= 0L) null
-      else (policyQuotaMb ?: 0L) + bonusCreditMb.coerceAtLeast(0L)
+      if (policyQuotaMb == null || policyQuotaMb <= 0L) null
+      else policyQuotaMb + bonusCreditMb.coerceAtLeast(0L)
 
   val quotaBytes: Long?
     get() = dataQuotaMb?.takeIf { it > 0L }?.times(1024L * 1024L)
@@ -253,7 +405,9 @@ enum class PauseObservedState(val wireName: String, val label: String) {
   UNKNOWN("UNKNOWN", "Unknown"),
   SHARING_ACTIVE("SHARING_ACTIVE", "Active"),
   PAUSED_VERIFIED("PAUSED_VERIFIED", "Paused"),
-  CALL_SUCCEEDED_PAUSE_UNVERIFIED("CALL_SUCCEEDED_PAUSE_UNVERIFIED", "Applying Pause"),
+  CALL_SUCCEEDED_PAUSE_UNVERIFIED("CALL_SUCCEEDED_PAUSE_UNVERIFIED", "Unconfirmed"),
+  UNVERIFIED_DISCONNECTED("UNVERIFIED_DISCONNECTED", "Offline · Unconfirmed"),
+  NATIVE_NOT_PAUSED("NATIVE_NOT_PAUSED", "Platform Active"),
   PERMISSION_DENIED("PERMISSION_DENIED", "Permission Denied"),
   FAILED("FAILED", "Failed"),
 }
@@ -264,7 +418,11 @@ data class TestClient(
   val discoverySource: String,
   val apInstance: String? = null,
   val isCurrentlyAssociated: Boolean,
+  val associationState: AssociationState = if (isCurrentlyAssociated) AssociationState.ONLINE else AssociationState.OFFLINE,
   val desiredSharing: SharingAuthState = SharingAuthState.ACTIVE,
+  val nativeEnforcementState: NativeEnforcementState = NativeEnforcementState.UNVERIFIED,
+  val nativeVerificationTimestampMs: Long? = null,
+  val nativeVerificationProvenance: String? = null,
   val desiredAccess: DesiredAccess = DesiredAccess.NONE,
   val observedAccess: ObservedAccess = ObservedAccess.UNKNOWN,
   val policySavedStatus: PolicyStageStatus = PolicyStageStatus.NONE,
@@ -294,6 +452,9 @@ data class TestClient(
   val detectedName: String? = null,
   val customName: String? = null,
   val operationalStatus: ClientOperationalStatus = ClientOperationalStatus.UNKNOWN,
+  val offlineResumePending: Boolean = false,
+  val scheduleSummary: ClientScheduleSummary? = null,
+  val nextScheduleTransition: ScheduleTransition? = null,
 )
 
 data class SoftApConfigSummary(
@@ -487,9 +648,18 @@ enum class RestServerStatus(val label: String) {
 enum class RestBindMode(val label: String) {
   HOTSPOT_ONLY("Hotspot Only"),
   LOCALHOST_ONLY("Localhost Only (127.0.0.1)"),
+  SELECTED_INTERFACES("Selected Interfaces (Multi-Bind)"),
   ALL_IPV4_INTERFACES("All IPv4 Interfaces (0.0.0.0)"),
   CUSTOM_ADDRESS("Custom IPv4 Address"),
 }
+
+data class ListenerBindOutcome(
+  val interfaceName: String,
+  val ipv4Address: String,
+  val port: Int,
+  val bound: Boolean,
+  val error: String? = null,
+)
 
 data class DetectedNetworkInterface(
   val name: String,
@@ -552,6 +722,7 @@ data class RestServerUiState(
   val port: Int = 5050,
   val bindMode: RestBindMode = RestBindMode.HOTSPOT_ONLY,
   val selectedInterfaceName: String? = null,
+  val selectedInterfaceAddresses: List<String> = emptyList(),
   val customBindIp: String? = null,
   val allowedCorsOrigins: List<String> = emptyList(),
   val boundIp: String? = null,
@@ -560,6 +731,8 @@ data class RestServerUiState(
   val boundInterface: String? = null,
   val boundCustomIp: String? = null,
   val boundSelectedInterfaceName: String? = null,
+  val boundSelectedInterfaceAddresses: List<String> = emptyList(),
+  val listenerOutcomes: List<ListenerBindOutcome> = emptyList(),
   val reachableUrl: String? = null,
   val localhostAccessUrl: String? = null,
   val hotspotAccessUrl: String? = null,
@@ -587,6 +760,7 @@ data class RestServerUiState(
   val masterPasswordConfigured: Boolean = false,
   val masterPasswordLockoutActive: Boolean = false,
   val masterPasswordRetryAfterSeconds: Int = 0,
+  val sessionPersistenceMode: String = "Keystore AES-256-GCM",
 ) {
   val dashboardUrl: String?
     get() = hotspotAccessUrl ?: tailscaleAccessUrl ?: localhostAccessUrl ?: reachableUrl?.let { "$it/" }
@@ -601,6 +775,8 @@ data class RestServerUiState(
         RestBindMode.CUSTOM_ADDRESS ->
           customBindIp?.trim().orEmpty() != boundCustomIp?.trim().orEmpty() ||
             selectedInterfaceName.orEmpty() != boundSelectedInterfaceName.orEmpty()
+        RestBindMode.SELECTED_INTERFACES ->
+          selectedInterfaceAddresses.sorted() != boundSelectedInterfaceAddresses.sorted()
         else -> false
       }
     }
@@ -627,6 +803,7 @@ data class HotspotUiState(
   val pauseInvestigation: NativePauseInvestigationState = NativePauseInvestigationState(),
   val restServer: RestServerUiState = RestServerUiState(),
   val defaultSettings: DefaultPolicySettings = DefaultPolicySettings(),
+  val limitEnforcement: LimitEnforcementResolution = LimitEnforcementResolution(),
   val verificationProgress: VerificationProgress? = null,
   val lastPolicySummary: LastPolicyVerificationSummary? = null,
   val lastNativeLimitProbeDetail: String? = null,
@@ -638,7 +815,12 @@ data class HotspotUiState(
   val isProbing: Boolean = false,
   val phaseGateRecommendation: String = "Phase 0 probe pending",
   val recoveryStatusNote: String? = null,
+  val hostDevice: HostDeviceDiagnostics = HostDeviceDiagnostics(),
+  val dnsDomain: DnsDomainUiState = DnsDomainUiState(),
   val aboutInfo: AppAboutInfo = AppAboutInfoProvider.snapshot(shizukuStatus, shizukuDiagnostics),
+  val schedulesByMac: Map<String, List<ScheduleWindow>> = emptyMap(),
+  val schedulePrecisionMode: SchedulePrecisionMode = SchedulePrecisionMode.INEXACT_FALLBACK,
+  val exactAlarmPermissionGranted: Boolean = false,
 ) {
   val canInvokePauseSharing: Boolean
     get() =

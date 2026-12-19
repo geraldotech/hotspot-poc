@@ -625,7 +625,7 @@ class SamsungPauseSharingInspector(
       val ret = method.invoke(target.instance, macArg, arg1)
       runCatching { Thread.sleep(250L) }
       val postDetails = if (semWifi != null) telemetry.readWifiApClientDetails(semWifi, norm) else null
-      val isDataLimit = limitType.equals("DATA", ignoreCase = true)
+      val isDataLimit = limitType.equals("DATA", ignoreCase = true) || limitType.equals("MOBILE_DATA", ignoreCase = true)
       val postTargetValue = if (isDataLimit) postDetails?.dataLimitRaw else postDetails?.timeLimitRaw
       val readbackMatched = postTargetValue != null && postTargetValue == rawValue
       val verificationNote =

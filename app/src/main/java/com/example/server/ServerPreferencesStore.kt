@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.DefaultPolicySettings
+import com.example.model.LimitEnforcementMode
 import com.example.model.RestBindMode
 import java.net.URI
 import java.util.Locale
@@ -22,6 +23,7 @@ data class StoredServerConfig(
   val port: Int = 5050,
   val bindMode: RestBindMode = RestBindMode.HOTSPOT_ONLY,
   val selectedInterfaceName: String? = null,
+  val selectedInterfaceAddresses: List<String> = emptyList(),
   val customBindIp: String? = null,
   val allowedCorsOrigins: List<String> = emptyList(),
 )
@@ -74,16 +76,25 @@ class ServerPreferencesStore(private val context: Context) {
   private val keyPort = intPreferencesKey("rest_server_port")
   private val keyBindMode = stringPreferencesKey("rest_bind_mode")
   private val keySelectedIface = stringPreferencesKey("rest_selected_iface")
+  private val keySelectedIfaceAddrs = stringPreferencesKey("rest_selected_iface_addrs")
   private val keyCustomBindIp = stringPreferencesKey("rest_custom_bind_ip")
   private val keyAllowedCorsOrigins = stringPreferencesKey("rest_allowed_cors_origins")
   private val keyDefaultQuotaMb = longPreferencesKey("default_quota_mb")
   private val keyDefaultTimeMin = intPreferencesKey("default_time_min")
+  private val keyLimitEnforcementMode = stringPreferencesKey("limit_enforcement_mode")
 
   suspend fun getServerConfig(): StoredServerConfig {
     val prefs = context.serverPrefsDataStore.data.first()
     val port = (prefs[keyPort] ?: 5050).coerceIn(1024, 65535)
     val bindMode = parseBindModeOrMigrate(prefs[keyBindMode])
     val iface = prefs[keySelectedIface]?.takeIf { it.isNotBlank() }
+    val selectedAddrs =
+      prefs[keySelectedIfaceAddrs]
+        .orEmpty()
+        .split(',', '\n', ';')
+        .map { it.trim() }
+        .filter { LocalNetworkResolver.isValidIpv4Literal(it) && it != "0.0.0.0" }
+        .distinct()
     val customIp = prefs[keyCustomBindIp]?.takeIf { it.isNotBlank() }
     val rawOrigins = prefs[keyAllowedCorsOrigins].orEmpty()
     val allowedOrigins = CorsOriginValidator.parseAndValidateList(rawOrigins).validOrigins
@@ -91,6 +102,7 @@ class ServerPreferencesStore(private val context: Context) {
       port = port,
       bindMode = bindMode,
       selectedInterfaceName = iface,
+      selectedInterfaceAddresses = selectedAddrs,
       customBindIp = customIp,
       allowedCorsOrigins = allowedOrigins,
     )
@@ -111,6 +123,7 @@ class ServerPreferencesStore(private val context: Context) {
     selectedInterfaceName: String?,
     allowedCorsOrigins: List<String>? = null,
     customBindIp: String? = null,
+    selectedInterfaceAddresses: List<String>? = null,
   ) {
     context.serverPrefsDataStore.edit { prefs ->
       prefs[keyPort] = port.coerceIn(1024, 65535)
@@ -119,6 +132,18 @@ class ServerPreferencesStore(private val context: Context) {
         prefs.remove(keySelectedIface)
       } else {
         prefs[keySelectedIface] = selectedInterfaceName.trim()
+      }
+      if (selectedInterfaceAddresses != null) {
+        val cleanAddrs =
+          selectedInterfaceAddresses
+            .map { it.trim() }
+            .filter { LocalNetworkResolver.isValidIpv4Literal(it) && it != "0.0.0.0" }
+            .distinct()
+        if (cleanAddrs.isEmpty()) {
+          prefs.remove(keySelectedIfaceAddrs)
+        } else {
+          prefs[keySelectedIfaceAddrs] = cleanAddrs.joinToString("\n")
+        }
       }
       if (customBindIp.isNullOrBlank()) {
         prefs.remove(keyCustomBindIp)
@@ -147,6 +172,19 @@ class ServerPreferencesStore(private val context: Context) {
     context.serverPrefsDataStore.edit { prefs ->
       if (quotaMb != null && quotaMb > 0L) prefs[keyDefaultQuotaMb] = quotaMb else prefs.remove(keyDefaultQuotaMb)
       if (timeMinutes != null && timeMinutes > 0) prefs[keyDefaultTimeMin] = timeMinutes else prefs.remove(keyDefaultTimeMin)
+    }
+  }
+
+  suspend fun getLimitEnforcementMode(): LimitEnforcementMode {
+    val prefs = context.serverPrefsDataStore.data.first()
+    val raw = prefs[keyLimitEnforcementMode]
+    return LimitEnforcementMode.entries.firstOrNull { it.name == raw || it.wireName == raw }
+      ?: LimitEnforcementMode.AUTO
+  }
+
+  suspend fun saveLimitEnforcementMode(mode: LimitEnforcementMode) {
+    context.serverPrefsDataStore.edit { prefs ->
+      prefs[keyLimitEnforcementMode] = mode.name
     }
   }
 }

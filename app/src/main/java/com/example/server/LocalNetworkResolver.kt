@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.example.model.DetectedNetworkInterface
+import com.example.model.ListenerBindOutcome
 import com.example.model.RestBindMode
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -15,11 +16,19 @@ data class NetworkDiscoverySnapshot(
   val vpnTransportDetected: Boolean = false,
 )
 
+data class BindTarget(
+  val interfaceName: String,
+  val ipAddress: String,
+  val inetAddress: InetAddress,
+)
+
 data class BindResolution(
   val ok: Boolean,
   val interfaceName: String? = null,
   val ipAddress: String? = null,
   val inetAddress: InetAddress? = null,
+  val targets: List<BindTarget> = emptyList(),
+  val resolutionErrors: List<String> = emptyList(),
   val hotspotIp: String? = null,
   val hotspotInterfaceName: String? = null,
   val tailscaleIp: String? = null,
@@ -48,7 +57,7 @@ data class AccessEndpointsSummary(
  * Security & accuracy invariants:
  * - Never invents a static gateway or Tailscale IP; reads OS-assigned IPv4 addresses only.
  * - Excludes carrier cellular interfaces (`rmnet*`, `ccmni*`, `pdp*`, `wwan*`, `ppp*`) from
- *   Hotspot/Custom selection; `ALL_IPV4_INTERFACES` (`0.0.0.0`) requires explicit user selection
+ *   Hotspot/Selected/Custom selection; `ALL_IPV4_INTERFACES` (`0.0.0.0`) requires explicit user selection
  *   and carries an explicit security warning.
  * - Never binds IPv6 wildcard (`::`).
  */
@@ -138,7 +147,7 @@ object LocalNetworkResolver {
           ipv4Address = ipv4Address,
           category = "CELLULAR_WAN_EXCLUDED",
           isEligible = false,
-          note = "Carrier cellular/WAN interface (excluded from Hotspot/Custom bind)",
+          note = "Carrier cellular/WAN interface (excluded from Hotspot/Selected/Custom bind)",
         )
       isLoopback ->
         DetectedNetworkInterface(
@@ -170,7 +179,7 @@ object LocalNetworkResolver {
           ipv4Address = ipv4Address,
           category = "PUBLIC_OR_LINKLOCAL_EXCLUDED",
           isEligible = false,
-          note = "Non-RFC1918 address (excluded from Hotspot/Custom bind)",
+          note = "Non-RFC1918 address (excluded from Hotspot/Selected/Custom bind)",
         )
       HOTSPOT_IFACE_PREFIXES.any { lower.startsWith(it) } ->
         DetectedNetworkInterface(
@@ -213,29 +222,47 @@ object LocalNetworkResolver {
     customBindIp: String? = null,
     discovered: List<DetectedNetworkInterface> = discoverLocalInterfaces(),
     vpnTransportDetected: Boolean = discovered.any { it.category == "TAILSCALE_VPN" || it.category == "VPN_TUNNEL" },
+    selectedInterfaceAddresses: List<String> = emptyList(),
   ): BindResolution {
     val hotspotIface = discovered.firstOrNull { it.category == "HOTSPOT_DOWNSTREAM" && it.isEligible }
     val tailscaleIface = discovered.firstOrNull { it.category == "TAILSCALE_VPN" && it.isEligible }
     val eligible = discovered.filter { it.isEligible }
 
-    return when (bindMode) {
-      RestBindMode.LOCALHOST_ONLY -> {
-        val lo = eligible.firstOrNull { it.category == "LOOPBACK" }
-        val ip = lo?.ipv4Address ?: "127.0.0.1"
-        val inet = runCatching { InetAddress.getByName(ip) }.getOrNull()
+    fun singleResolution(iface: String, ip: String, inet: InetAddress?): BindResolution =
+      if (inet == null) {
         BindResolution(
-          ok = inet != null,
-          interfaceName = lo?.name ?: "lo",
-          ipAddress = ip,
-          inetAddress = inet,
+          ok = false,
           hotspotIp = hotspotIface?.ipv4Address,
           hotspotInterfaceName = hotspotIface?.name,
           tailscaleIp = tailscaleIface?.ipv4Address,
           tailscaleInterfaceName = tailscaleIface?.name,
           vpnTransportDetected = vpnTransportDetected,
           availableInterfaces = discovered,
-          error = if (inet == null) "Unable to resolve loopback address $ip" else null,
+          error = "Failed to resolve $ip",
         )
+      } else {
+        val target = BindTarget(interfaceName = iface, ipAddress = ip, inetAddress = inet)
+        BindResolution(
+          ok = true,
+          interfaceName = iface,
+          ipAddress = ip,
+          inetAddress = inet,
+          targets = listOf(target),
+          hotspotIp = hotspotIface?.ipv4Address,
+          hotspotInterfaceName = hotspotIface?.name,
+          tailscaleIp = tailscaleIface?.ipv4Address,
+          tailscaleInterfaceName = tailscaleIface?.name,
+          vpnTransportDetected = vpnTransportDetected,
+          availableInterfaces = discovered,
+        )
+      }
+
+    return when (bindMode) {
+      RestBindMode.LOCALHOST_ONLY -> {
+        val lo = eligible.firstOrNull { it.category == "LOOPBACK" }
+        val ip = lo?.ipv4Address ?: "127.0.0.1"
+        val inet = runCatching { InetAddress.getByName(ip) }.getOrNull()
+        singleResolution(lo?.name ?: "lo", ip, inet)
       }
 
       RestBindMode.HOTSPOT_ONLY -> {
@@ -248,41 +275,92 @@ object LocalNetworkResolver {
             tailscaleInterfaceName = tailscaleIface?.name,
             vpnTransportDetected = vpnTransportDetected,
             availableInterfaces = discovered,
-            error = "Hotspot downstream interface (e.g. swlan0) has no active IPv4 address. Turn on Mobile Hotspot or choose Localhost / All IPv4 Interfaces / Custom Address.",
+            error = "Hotspot downstream interface (e.g. swlan0) has no active IPv4 address. Turn on Mobile Hotspot or choose Localhost / Selected Interfaces / All IPv4 / Custom Address.",
           )
         } else {
           val inet = runCatching { InetAddress.getByName(hotspotIface.ipv4Address) }.getOrNull()
-          BindResolution(
-            ok = inet != null,
-            interfaceName = hotspotIface.name,
-            ipAddress = hotspotIface.ipv4Address,
-            inetAddress = inet,
-            hotspotIp = hotspotIface.ipv4Address,
-            hotspotInterfaceName = hotspotIface.name,
+          singleResolution(hotspotIface.name, hotspotIface.ipv4Address, inet)
+        }
+      }
+
+      RestBindMode.SELECTED_INTERFACES -> {
+        val requestedIps = selectedInterfaceAddresses.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (requestedIps.isEmpty()) {
+          return BindResolution(
+            ok = false,
+            hotspotIp = hotspotIface?.ipv4Address,
+            hotspotInterfaceName = hotspotIface?.name,
             tailscaleIp = tailscaleIface?.ipv4Address,
             tailscaleInterfaceName = tailscaleIface?.name,
             vpnTransportDetected = vpnTransportDetected,
             availableInterfaces = discovered,
-            error = if (inet == null) "Failed to resolve ${hotspotIface.ipv4Address}" else null,
+            error = "Select at least one eligible IPv4 interface to bind.",
+          )
+        }
+        val resolvedTargets = mutableListOf<BindTarget>()
+        val errors = mutableListOf<String>()
+        for (ip in requestedIps) {
+          if (!isValidIpv4Literal(ip)) {
+            errors.add("Invalid IPv4 address '$ip'.")
+            continue
+          }
+          if (ip == "0.0.0.0") {
+            errors.add("0.0.0.0 cannot be added to Selected Interfaces; use All IPv4 Interfaces mode instead.")
+            continue
+          }
+          val excluded = discovered.firstOrNull { it.ipv4Address == ip && !it.isEligible }
+          if (excluded != null) {
+            errors.add("Excluded interface ${excluded.name} ($ip): ${excluded.note}.")
+            continue
+          }
+          val matched = eligible.firstOrNull { it.ipv4Address == ip }
+          if (matched == null) {
+            errors.add("Interface for $ip is not currently active or eligible.")
+            continue
+          }
+          val inet = runCatching { InetAddress.getByName(matched.ipv4Address) }.getOrNull()
+          if (inet == null) {
+            errors.add("Failed to resolve InetAddress for ${matched.name} (${matched.ipv4Address}).")
+            continue
+          }
+          resolvedTargets.add(BindTarget(matched.name, matched.ipv4Address, inet))
+        }
+        if (resolvedTargets.isEmpty()) {
+          BindResolution(
+            ok = false,
+            targets = emptyList(),
+            resolutionErrors = errors,
+            hotspotIp = hotspotIface?.ipv4Address,
+            hotspotInterfaceName = hotspotIface?.name,
+            tailscaleIp = tailscaleIface?.ipv4Address,
+            tailscaleInterfaceName = tailscaleIface?.name,
+            vpnTransportDetected = vpnTransportDetected,
+            availableInterfaces = discovered,
+            error = errors.firstOrNull() ?: "No selected interfaces could be resolved.",
+          )
+        } else {
+          val primary = resolvedTargets.first()
+          BindResolution(
+            ok = true,
+            interfaceName = primary.interfaceName,
+            ipAddress = primary.ipAddress,
+            inetAddress = primary.inetAddress,
+            targets = resolvedTargets,
+            resolutionErrors = errors,
+            hotspotIp = hotspotIface?.ipv4Address,
+            hotspotInterfaceName = hotspotIface?.name,
+            tailscaleIp = tailscaleIface?.ipv4Address,
+            tailscaleInterfaceName = tailscaleIface?.name,
+            vpnTransportDetected = vpnTransportDetected,
+            availableInterfaces = discovered,
+            error = errors.takeIf { it.isNotEmpty() }?.joinToString("; "),
           )
         }
       }
 
       RestBindMode.ALL_IPV4_INTERFACES -> {
         val wildcardInet = runCatching { InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0)) }.getOrNull()
-        BindResolution(
-          ok = wildcardInet != null,
-          interfaceName = "all_ipv4",
-          ipAddress = "0.0.0.0",
-          inetAddress = wildcardInet,
-          hotspotIp = hotspotIface?.ipv4Address,
-          hotspotInterfaceName = hotspotIface?.name,
-          tailscaleIp = tailscaleIface?.ipv4Address,
-          tailscaleInterfaceName = tailscaleIface?.name,
-          vpnTransportDetected = vpnTransportDetected,
-          availableInterfaces = discovered,
-          error = if (wildcardInet == null) "Failed to resolve 0.0.0.0 wildcard IPv4 address." else null,
-        )
+        singleResolution("all_ipv4", "0.0.0.0", wildcardInet)
       }
 
       RestBindMode.CUSTOM_ADDRESS -> {
@@ -339,19 +417,7 @@ object LocalNetworkResolver {
           }
           val matchedEligible = eligible.firstOrNull { it.ipv4Address == trimmedCustomIp }
           val inet = runCatching { InetAddress.getByName(trimmedCustomIp) }.getOrNull()
-          BindResolution(
-            ok = inet != null,
-            interfaceName = matchedEligible?.name ?: "custom_ipv4",
-            ipAddress = trimmedCustomIp,
-            inetAddress = inet,
-            hotspotIp = hotspotIface?.ipv4Address,
-            hotspotInterfaceName = hotspotIface?.name,
-            tailscaleIp = tailscaleIface?.ipv4Address,
-            tailscaleInterfaceName = tailscaleIface?.name,
-            vpnTransportDetected = vpnTransportDetected,
-            availableInterfaces = discovered,
-            error = if (inet == null) "Failed to resolve custom IPv4 $trimmedCustomIp" else null,
-          )
+          singleResolution(matchedEligible?.name ?: "custom_ipv4", trimmedCustomIp, inet)
         } else {
           val chosen =
             if (!selectedInterfaceName.isNullOrBlank()) {
@@ -379,19 +445,7 @@ object LocalNetworkResolver {
             )
           } else {
             val inet = runCatching { InetAddress.getByName(chosen.ipv4Address) }.getOrNull()
-            BindResolution(
-              ok = inet != null,
-              interfaceName = chosen.name,
-              ipAddress = chosen.ipv4Address,
-              inetAddress = inet,
-              hotspotIp = hotspotIface?.ipv4Address,
-              hotspotInterfaceName = hotspotIface?.name,
-              tailscaleIp = tailscaleIface?.ipv4Address,
-              tailscaleInterfaceName = tailscaleIface?.name,
-              vpnTransportDetected = vpnTransportDetected,
-              availableInterfaces = discovered,
-              error = if (inet == null) "Failed to resolve ${chosen.ipv4Address}" else null,
-            )
+            singleResolution(chosen.name, chosen.ipv4Address, inet)
           }
         }
       }
@@ -406,6 +460,7 @@ object LocalNetworkResolver {
     boundInterface: String?,
     discovered: List<DetectedNetworkInterface>,
     vpnTransportDetected: Boolean,
+    boundTargets: List<ListenerBindOutcome> = emptyList(),
   ): AccessEndpointsSummary {
     val hotspot = discovered.firstOrNull { it.category == "HOTSPOT_DOWNSTREAM" && it.isEligible }
     val tailscale = discovered.firstOrNull { it.category == "TAILSCALE_VPN" && it.isEligible }
@@ -413,11 +468,16 @@ object LocalNetworkResolver {
     val tailscaleIface = tailscale?.name
     val activeWithoutKernelIp = vpnTransportDetected && tailscaleIp == null
 
-    if (!isRunning || boundIp.isNullOrBlank()) {
+    val activeOutcomes = boundTargets.filter { it.bound }
+    val effectiveBoundIps =
+      if (activeOutcomes.isNotEmpty()) activeOutcomes.map { it.ipv4Address }.toSet()
+      else listOfNotNull(boundIp?.takeIf { it.isNotBlank() }).toSet()
+
+    if (!isRunning || effectiveBoundIps.isEmpty()) {
       val note =
         when {
           tailscaleIp != null ->
-            "Tailscale IP $tailscaleIp ($tailscaleIface) detected. Start server in All IPv4 Interfaces (0.0.0.0) or Custom Address to accept Tailscale traffic."
+            "Tailscale IP $tailscaleIp ($tailscaleIface) detected. Start server in Selected Interfaces, All IPv4 (0.0.0.0), or Custom Address to accept Tailscale traffic."
           activeWithoutKernelIp ->
             "VPN transport active without a visible 100.64.0.0/10 kernel IPv4 address (Tailscale may use userspace netstack). Use 0.0.0.0 to accept local/loopback forwarding, then verify from a peer."
           else ->
@@ -436,19 +496,19 @@ object LocalNetworkResolver {
       )
     }
 
-    val isWildcard = boundIp == "0.0.0.0"
+    val isWildcard = "0.0.0.0" in effectiveBoundIps
     val localhostUrl =
-      if (isWildcard || boundIp == "127.0.0.1" || boundIp.startsWith("127.")) {
+      if (isWildcard || effectiveBoundIps.any { it == "127.0.0.1" || it.startsWith("127.") }) {
         "http://127.0.0.1:$port/"
       } else null
 
     val hotspotUrl =
-      if (hotspot != null && (isWildcard || boundIp == hotspot.ipv4Address)) {
+      if (hotspot != null && (isWildcard || hotspot.ipv4Address in effectiveBoundIps)) {
         "http://${hotspot.ipv4Address}:$port/"
       } else null
 
     val tailscaleUrl =
-      if (tailscaleIp != null && (isWildcard || boundIp == tailscaleIp)) {
+      if (tailscaleIp != null && (isWildcard || tailscaleIp in effectiveBoundIps)) {
         "http://$tailscaleIp:$port/"
       } else null
 
@@ -458,26 +518,38 @@ object LocalNetworkResolver {
           hotspot?.ipv4Address?.let { "http://$it:$port" }
             ?: tailscaleIp?.let { "http://$it:$port" }
             ?: "http://127.0.0.1:$port"
-        else -> "http://$boundIp:$port"
+        hotspotUrl != null -> hotspotUrl.removeSuffix("/")
+        tailscaleUrl != null -> tailscaleUrl.removeSuffix("/")
+        localhostUrl != null -> localhostUrl.removeSuffix("/")
+        else -> "http://${effectiveBoundIps.first()}:$port"
       }
 
     val listeners =
-      if (isWildcard) {
+      if (activeOutcomes.isNotEmpty()) {
+        activeOutcomes.map { outcome ->
+          if (outcome.ipv4Address == "0.0.0.0") {
+            "IPv4 0.0.0.0:${outcome.port} (AF_INET wildcard · IPv6 disabled)"
+          } else {
+            "IPv4 ${outcome.ipv4Address}:${outcome.port} (${outcome.interfaceName} · IPv6 disabled)"
+          }
+        }
+      } else if (isWildcard) {
         listOf("IPv4 0.0.0.0:$port (AF_INET wildcard · IPv6 disabled)")
       } else {
-        listOf("IPv4 $boundIp:$port (${boundInterface ?: bindMode.name} · IPv6 disabled)")
+        listOf("IPv4 ${boundIp!!}:$port (${boundInterface ?: bindMode.name} · IPv6 disabled)")
       }
 
+    val boundDesc = effectiveBoundIps.joinToString(", ")
     val tsNote =
       when {
         tailscaleUrl != null ->
-          "Tailscale $tailscaleIp ($tailscaleIface) is covered by $boundIp:$port. Actual peer reachability still requires active Tailscale VPN routing & ACLs (verify from another peer)."
+          "Tailscale $tailscaleIp ($tailscaleIface) is covered by $boundDesc:$port. Actual peer reachability still requires active Tailscale VPN routing & ACLs (verify from another peer)."
         activeWithoutKernelIp && isWildcard ->
           "Android VPN transport detected without a 100.64.0.0/10 kernel interface (possible Tailscale userspace forwarding). 0.0.0.0:$port accepts 127.0.0.1 forwarding, but peer reachability is UNVERIFIED until tested from a peer."
         tailscaleIp != null ->
-          "Tailscale $tailscaleIp detected, but server is bound strictly to $boundIp:$port ($bindMode). Switch to All IPv4 Interfaces (0.0.0.0) or Custom Address ($tailscaleIp) and Restart."
+          "Tailscale $tailscaleIp detected, but server is bound strictly to $boundDesc:$port ($bindMode). Switch to Selected Interfaces, All IPv4 (0.0.0.0), or Custom Address ($tailscaleIp) and Restart."
         activeWithoutKernelIp ->
-          "VPN transport active, but server is bound strictly to $boundIp:$port ($bindMode). Switch to All IPv4 Interfaces (0.0.0.0) and Restart to allow 127.0.0.1/VPN paths."
+          "VPN transport active, but server is bound strictly to $boundDesc:$port ($bindMode). Switch to All IPv4 Interfaces (0.0.0.0) and Restart to allow 127.0.0.1/VPN paths."
         else ->
           "No active Tailscale/VPN interface detected on kernel or ConnectivityManager."
       }

@@ -195,6 +195,12 @@ class HotspotV010RegressionTest {
 
     override fun probeGlobalHotspotQuota(action: String?, rawLimitValue: Long): String =
       JSONObject().put("ok", true).toString()
+
+    override fun probeDomainDnsCapabilities(): String =
+      JSONObject().put("ok", true).put("samsungNativeDnsSupported", false).toString()
+
+    override fun setTestNetworkTetheringPreference(preferTestNetworks: Boolean): String =
+      JSONObject().put("ok", false).put("preferTestNetworks", preferTestNetworks).put("error", "Test stub").toString()
   }
 
   private fun buildHarness(
@@ -511,45 +517,64 @@ class HotspotV010RegressionTest {
     val day2Ms = day1Ms + 86_400_000L // 2026-01-02T00:00:00Z
     val mac = "aa:bb:cc:dd:ee:01"
 
-    // Day 1: 1,000,000 bytes over Cellular
+    // Day 1: establish initial baseline (500,000 raw preexisting bytes -> 0 confirmed), then +1,000,000 over Cellular
     reportRepo.observeClientCounters(
       clients = listOf(
         TestClient(
           associationMac = mac,
           label = "=CMD|Calc",
           discoverySource = "Test",
+          telemetrySource = "SemWifiManager.getWifiApClientDetails",
           isCurrentlyAssociated = true,
           lastSeenAtMs = day1Ms,
           customName = "=CMD|Calc",
-          totalBytes = 1_000_000L,
+          totalBytes = 500_000L,
+        )
+      ),
+      upstreamMode = UpstreamMode.CELLULAR,
+      nowMs = day1Ms + 1_800_000L,
+    )
+    reportRepo.observeClientCounters(
+      clients = listOf(
+        TestClient(
+          associationMac = mac,
+          label = "=CMD|Calc",
+          discoverySource = "Test",
+          telemetrySource = "SemWifiManager.getWifiApClientDetails",
+          isCurrentlyAssociated = true,
+          lastSeenAtMs = day1Ms,
+          customName = "=CMD|Calc",
+          totalBytes = 1_500_000L,
         )
       ),
       upstreamMode = UpstreamMode.CELLULAR,
       nowMs = day1Ms + 3_600_000L,
     )
-    // Day 2: raw grows to 1,500,000 over Wi-Fi Sharing (+500,000)
+    // Day 2: raw grows to 2,000,000 over Wi-Fi Sharing (+500,000)
     reportRepo.observeClientCounters(
       clients = listOf(
         TestClient(
           associationMac = mac,
           label = "=CMD|Calc",
           discoverySource = "Test",
+          telemetrySource = "SemWifiManager.getWifiApClientDetails",
           isCurrentlyAssociated = true,
           lastSeenAtMs = day2Ms,
           customName = "=CMD|Calc",
-          totalBytes = 1_500_000L,
+          totalBytes = 2_000_000L,
         )
       ),
       upstreamMode = UpstreamMode.WIFI_SHARING,
       nowMs = day2Ms + 3_600_000L,
     )
-    // Day 2: counter resets and adds 250,000 bytes over Cellular
+    // Day 2: confirmed hotspot session epoch reset and adds 250,000 bytes over Cellular
     reportRepo.observeClientCounters(
       clients = listOf(
         TestClient(
           associationMac = mac,
           label = "=CMD|Calc",
           discoverySource = "Test",
+          telemetrySource = "SemWifiManager.getWifiApClientDetails",
           isCurrentlyAssociated = true,
           lastSeenAtMs = day2Ms,
           customName = "=CMD|Calc",
@@ -558,6 +583,8 @@ class HotspotV010RegressionTest {
       ),
       upstreamMode = UpstreamMode.CELLULAR,
       nowMs = day2Ms + 7_200_000L,
+      epochId = "epoch_2",
+      confirmedReset = true,
     )
     reportRepo.recordLifecycleEvent(
       mac = mac,
@@ -580,7 +607,9 @@ class HotspotV010RegressionTest {
     assertEquals(1_250_000L, clientReport.cellularBytes)
     assertEquals(500_000L, clientReport.wifiSharingBytes)
     assertEquals(2, clientReport.dailySeries.size)
-    assertEquals(1, clientReport.events.size)
+    assertEquals(2, clientReport.events.size)
+    assertTrue(clientReport.events.any { it.eventType == "PAUSE_APPLIED" })
+    assertTrue(clientReport.events.any { it.eventType == UsageReportRepository.EVENT_COUNTER_RESET })
 
     // CSV export must neutralize spreadsheet formula injection
     val csv = UsageReportRepository.exportClientReportCsv(clientReport)
@@ -640,7 +669,7 @@ class HotspotV010RegressionTest {
 
     // Hash-based navigation routes & empty state
     assertTrue(htmlStr.contains("#reports"))
-    assertTrue(htmlStr.contains("#about"))
+    assertTrue(htmlStr.contains("#server/about"))
     assertTrue(jsStr.contains("#clients/"))
     assertTrue(jsStr.contains("clean === 'reports'"))
     assertTrue(jsStr.contains("clean === 'about'"))
@@ -812,11 +841,9 @@ class HotspotV010RegressionTest {
     composeTestRule.onNodeWithTag("save_master_password_button").performScrollTo().performClick()
     assertEquals("StrongPass123!", masterPwdSaved)
 
-    // 4. Settings Tab -> Shared About Card showing 0.10
-    composeTestRule.onNodeWithTag("nav_settings").performClick()
-    composeTestRule.waitForIdle()
+    // 4. Server Tab -> Shared About Card showing version
     composeTestRule
-      .onNodeWithTag("settings_tab_list")
+      .onNodeWithTag("server_tab_list")
       .performScrollToNode(hasTestTag("about_card"))
     composeTestRule
       .onNode(

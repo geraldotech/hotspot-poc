@@ -118,6 +118,19 @@ class SoftApReflectionInspector(rawContext: Context?) {
     rawLimitValue: Long,
   ): String = pauseInspector.probeGlobalHotspotQuotaJson(action, rawLimitValue)
 
+  fun probeDomainDnsCapabilitiesJson(): String =
+    DomainDnsCapabilityInspector.probeCapabilitiesJson(
+      context = context,
+      connectivityManager = connectivityManager,
+      pauseInspector = pauseInspector,
+    )
+
+  fun setTestNetworkTetheringPreferenceJson(preferTestNetworks: Boolean): String =
+    DomainDnsCapabilityInspector.setPreferTestNetworksJson(
+      context = context,
+      prefer = preferTestNetworks,
+    )
+
   fun registerObservers() {
     runCatching { registerObserversInternal() }
     runCatching { pauseInspector.registerSemWifiTelemetryCallbacks() }

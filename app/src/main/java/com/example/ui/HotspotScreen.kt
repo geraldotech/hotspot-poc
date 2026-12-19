@@ -60,7 +60,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.dns.DnsPreset
+import com.example.dns.DnsTestTarget
+import com.example.dns.DomainEnforcementMode
+import com.example.dns.DomainMatchMode
+import com.example.dns.DomainRuleScope
 import com.example.model.HotspotUiState
+import com.example.model.LimitEnforcementMode
 import com.example.model.PauseMethodCandidate
 import com.example.model.RestBindMode
 import com.example.model.TestClient
@@ -68,6 +74,7 @@ import com.example.model.UserServiceState
 import com.example.reporting.ClientUsageReport
 import com.example.reporting.UsageReportRepository
 import com.example.reporting.UsageSummaryReport
+import com.example.schedule.ScheduleWindow
 
 enum class HotspotNavTab(val testTag: String, val labelRes: Int) {
   HOME("nav_home", R.string.nav_home),
@@ -92,6 +99,10 @@ fun HotspotScreen(
   onDismissPending: () -> Unit,
   onPauseClient: (TestClient) -> Unit = {},
   onResumeClient: (TestClient) -> Unit = {},
+  onAllowReconnect: (TestClient) -> Unit = {},
+  onSaveClientSchedules: (String, List<ScheduleWindow>) -> Unit = { _, _ -> },
+  onDeleteClientSchedules: (String) -> Unit = {},
+  onOverrideClientSchedule: (String, Int?, String?) -> Unit = { _, _, _ -> },
   onTestNativeClientLimit: (TestClient, String, Long) -> Unit = { _, _, _ -> },
   onRefreshGlobalQuota: () -> Unit = {},
   onTestGlobalQuota: (Long) -> Unit = {},
@@ -107,7 +118,7 @@ fun HotspotScreen(
   onStartServer: () -> Unit = {},
   onStopServer: () -> Unit = {},
   onRestartServer: () -> Unit = {},
-  onUpdateServerConfig: (Int, RestBindMode, String?, List<String>?, String?) -> Unit = { _, _, _, _, _ -> },
+  onUpdateServerConfig: (Int, RestBindMode, String?, List<String>?, String?, List<String>?) -> Unit = { _, _, _, _, _, _ -> },
   onRotateBearerToken: () -> Unit = {},
   onRevokeBearerToken: () -> Unit = {},
   onFetchActiveTokenForCopy: suspend () -> String? = { null },
@@ -118,16 +129,36 @@ fun HotspotScreen(
   onSetMasterPassword: (String) -> Result<Unit> = { Result.success(Unit) },
   onClearMasterPassword: () -> Unit = {},
   onSaveDefaultSettings: (Long?, Int?) -> Unit = { _, _ -> },
+  onUpdateLimitEnforcementMode: (LimitEnforcementMode) -> Unit = {},
   usageSummaryReport: UsageSummaryReport? = null,
   selectedClientReport: ClientUsageReport? = null,
   reportsLoading: Boolean = false,
   onLoadUsageReports: (Int?, String?, String?, String?) -> Unit = { _, _, _, _ -> },
   onExportClientCsv: (ClientUsageReport) -> String = { UsageReportRepository.exportClientReportCsv(it) },
   onExportClientJson: (ClientUsageReport) -> String = { UsageReportRepository.exportClientReportJson(it) },
+  dnsDomainFeedback: String? = null,
+  onClearDnsDomainFeedback: () -> Unit = {},
+  onRefreshHostDevice: () -> Unit = {},
+  onProbeDnsDomainCapabilities: () -> Unit = {},
+  onSaveDnsConfig: (DnsPreset, String, String, String, String) -> Unit = { _, _, _, _, _ -> },
+  onRestoreSystemDns: () -> Unit = {},
+  onRunDnsTest: (DnsTestTarget, String) -> Unit = { _, _ -> },
+  onSetGlobalDomainBlocking: (Boolean) -> Unit = {},
+  onAddDomainRule: (String, DomainMatchMode, DomainRuleScope, String?) -> Unit = { _, _, _, _ -> },
+  onUpdateDomainRule: (String, String?, DomainMatchMode?, Boolean?, DomainRuleScope?, String?) -> Unit = { _, _, _, _, _, _ -> },
+  onDeleteDomainRule: (String) -> Unit = {},
+  onExportDomainRulesJson: () -> String = { "{}" },
+  onImportDomainRulesJson: (String) -> Unit = {},
+  onStartDomainEnforcement: (DomainEnforcementMode, Boolean) -> Unit = { _, _ -> },
+  onStopDomainEnforcement: () -> Unit = {},
+  onSetDomainEventLoggingOptIn: (Boolean) -> Unit = {},
+  onClearDomainEvents: () -> Unit = {},
+  onExportDomainEventsJson: () -> String = { "[]" },
 ) {
   val context = LocalContext.current
   var activeTab by rememberSaveable { mutableStateOf(HotspotNavTab.HOME) }
   var showAdvancedDiagnostics by rememberSaveable { mutableStateOf(false) }
+  var showDnsDomainScreen by rememberSaveable { mutableStateOf(false) }
 
   LaunchedEffect(activeTab) {
     if (activeTab == HotspotNavTab.REPORTS) {
@@ -137,6 +168,7 @@ fun HotspotScreen(
 
   var editingClient by remember { mutableStateOf<TestClient?>(null) }
   var editingPolicyClient by remember { mutableStateOf<TestClient?>(null) }
+  var editingScheduleClient by remember { mutableStateOf<TestClient?>(null) }
   var quickCreditsClient by remember { mutableStateOf<TestClient?>(null) }
 
   val shizukuBound =
@@ -206,6 +238,55 @@ fun HotspotScreen(
       },
       onDismiss = { editingPolicyClient = null },
     )
+  }
+
+  editingScheduleClient?.let { client ->
+    val freshClient =
+      state.clients.firstOrNull { it.associationMac == client.associationMac } ?: client
+    val windows = state.schedulesByMac[freshClient.associationMac].orEmpty()
+    ClientScheduleDialog(
+      client = freshClient,
+      existingWindows = windows,
+      precisionMode = state.schedulePrecisionMode,
+      exactAlarmGranted = state.exactAlarmPermissionGranted,
+      onSaveWindows = { updated ->
+        onSaveClientSchedules(freshClient.associationMac, updated)
+        editingScheduleClient = null
+      },
+      onDeleteAll = {
+        onDeleteClientSchedules(freshClient.associationMac)
+        editingScheduleClient = null
+      },
+      onOverrideTemporary = { minutes, reason ->
+        onOverrideClientSchedule(freshClient.associationMac, minutes, reason)
+      },
+      onDismiss = { editingScheduleClient = null },
+    )
+  }
+
+  if (showDnsDomainScreen) {
+    DnsDomainScreen(
+      state = state,
+      feedbackMessage = dnsDomainFeedback,
+      onClearFeedback = onClearDnsDomainFeedback,
+      onBack = { showDnsDomainScreen = false },
+      onSaveDns = onSaveDnsConfig,
+      onRestoreSystemDns = onRestoreSystemDns,
+      onRunDnsTest = onRunDnsTest,
+      onProbeCapabilities = onProbeDnsDomainCapabilities,
+      onSetGlobalBlocking = onSetGlobalDomainBlocking,
+      onAddRule = onAddDomainRule,
+      onUpdateRule = onUpdateDomainRule,
+      onDeleteRule = onDeleteDomainRule,
+      onExportRulesJson = onExportDomainRulesJson,
+      onImportRulesJson = onImportDomainRulesJson,
+      onStartEnforcement = onStartDomainEnforcement,
+      onStopEnforcement = onStopDomainEnforcement,
+      onSetEventLoggingOptIn = onSetDomainEventLoggingOptIn,
+      onClearEvents = onClearDomainEvents,
+      onExportEventsJson = onExportDomainEventsJson,
+    )
+    return
   }
 
   if (showAdvancedDiagnostics) {
@@ -384,6 +465,11 @@ fun HotspotScreen(
                   onEditLabel = { editingClient = it },
                   onOpenCredits = { quickCreditsClient = it },
                   onOpenPolicy = { editingPolicyClient = it },
+                  onOpenSchedule = { editingScheduleClient = it },
+                  onAllowReconnect = onAllowReconnect,
+                  onOverrideSchedule = {
+                    onOverrideClientSchedule(it.associationMac, 60, "Quick 1h override")
+                  },
                   onResetUsageBaseline = { onResetClientUsageBaseline(it.associationMac) },
                 )
 
@@ -414,6 +500,11 @@ fun HotspotScreen(
                   onRevokeAllSessions = onRevokeAllBrowserSessions,
                   onSetMasterPassword = onSetMasterPassword,
                   onClearMasterPassword = onClearMasterPassword,
+                  state = state,
+                  onRefreshHostDevice = onRefreshHostDevice,
+                  onRequestShizukuPermission = onRequestShizukuPermission,
+                  onOpenAdvancedDiagnostics = { showAdvancedDiagnostics = true },
+                  onCopyReport = onCopyReport,
                 )
 
               HotspotNavTab.SETTINGS ->
@@ -421,9 +512,11 @@ fun HotspotScreen(
                   state = state,
                   onRequestShizukuPermission = onRequestShizukuPermission,
                   onSaveDefaultSettings = onSaveDefaultSettings,
+                  onUpdateLimitEnforcementMode = onUpdateLimitEnforcementMode,
                   onRestoreOriginalConfig = onRestoreOriginalConfig,
                   onCopyReport = onCopyReport,
                   onOpenAdvancedDiagnostics = { showAdvancedDiagnostics = true },
+                  onOpenDnsDomainScreen = { showDnsDomainScreen = true },
                 )
             }
           }

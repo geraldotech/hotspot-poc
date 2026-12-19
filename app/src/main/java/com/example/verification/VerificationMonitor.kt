@@ -39,6 +39,7 @@ data class PauseVerificationOutcome(
   val observedTrafficBytesDelta: Long?,
   val nativePausedObservedAtMs: Long?,
   val trafficStallObservedAtMs: Long?,
+  val observedAtMs: Long = System.currentTimeMillis(),
   val summary: String,
 )
 
@@ -196,8 +197,8 @@ class VerificationMonitor(
   }
 
   /**
-   * Observes asynchronous Pause Sharing transitions over bounded polls while capturing
-   * `nativePausedObservedAtMs` and passive `trafficStallObservedAtMs` without fabricating enforcement.
+   * Evaluates independent connectivity and native readback evidence for Pause Sharing without
+   * treating Wi-Fi disconnection as automatic API failure or as proof of native enforcement.
    */
   suspend fun verifyPauseSharing(
     targetMac: String,
@@ -235,7 +236,7 @@ class VerificationMonitor(
         if (bytesNow == prevBytes && trafficStallObservedAtMs == null) {
           trafficStallObservedAtMs = lastSnapshot.observedAtMs
         } else if (bytesNow > prevBytes) {
-          trafficStallObservedAtMs = null // Reset stall timestamp when traffic resumes
+          trafficStallObservedAtMs = null
         }
       }
       prevBytes = bytesNow
@@ -253,22 +254,69 @@ class VerificationMonitor(
       otherPreviouslyAssociatedMacs.isEmpty() ||
         otherPreviouslyAssociatedMacs.all { lastSnapshot.associatedMacs.contains(it.lowercase()) }
     val platformPaused = lastSnapshot.platformPausedByMac[normalizedTarget]
+    val isCurrentlyAssociated = lastSnapshot.associatedMacs.contains(normalizedTarget)
 
     val connectivityStatus =
       when {
-        !wifiContinuous -> ConnectivityVerificationStatus.WIFI_DISCONNECTED
+        !isCurrentlyAssociated || !wifiContinuous -> ConnectivityVerificationStatus.WIFI_DISCONNECTED
         bytesDelta == null -> ConnectivityVerificationStatus.WIFI_ASSOCIATED_COUNTER_UNAVAILABLE
         bytesDelta > 0L -> ConnectivityVerificationStatus.WIFI_ASSOCIATED_TRAFFIC_FLOWING
         else -> ConnectivityVerificationStatus.WIFI_ASSOCIATED_TRAFFIC_IDLE
       }
 
     return when {
-      !wifiContinuous ->
+      // Case 1: Native readback explicitly confirms PAUSED (works whether online or disconnected).
+      pause && platformPaused == true ->
         PauseVerificationOutcome(
-          finalState = PauseObservedState.FAILED,
-          operationStatus = OperationStatus.FAILED,
+          finalState = PauseObservedState.PAUSED_VERIFIED,
+          operationStatus = OperationStatus.VERIFIED,
           connectivityStatus = connectivityStatus,
-          enforcementVerdict = EnforcementVerdict.FAILED,
+          enforcementVerdict = EnforcementVerdict.VERIFIED_PAUSED,
+          wifiStayedConnected = wifiContinuous && isCurrentlyAssociated,
+          unrelatedClientIntact = unrelatedIntact,
+          hotspotContinuedRunning = hotspotContinuous,
+          platformConfirmedPaused = true,
+          observedTrafficBytesDelta = bytesDelta,
+          nativePausedObservedAtMs = nativePausedObservedAtMs,
+          trafficStallObservedAtMs = trafficStallObservedAtMs,
+          observedAtMs = lastSnapshot.observedAtMs,
+          summary =
+            if (wifiContinuous && isCurrentlyAssociated) {
+              "Verified: $normalizedTarget remained Wi-Fi connected and platform reported Sharing Paused" +
+                (bytesDelta?.let { " (observed byte delta=$it B)." } ?: ".")
+            } else {
+              "Platform readback confirmed PAUSED for $normalizedTarget while client Wi-Fi association is offline."
+            },
+        )
+      // Case 2: Native readback explicitly confirms ACTIVE after resume.
+      !pause && platformPaused == false ->
+        PauseVerificationOutcome(
+          finalState = PauseObservedState.SHARING_ACTIVE,
+          operationStatus = OperationStatus.VERIFIED,
+          connectivityStatus = connectivityStatus,
+          enforcementVerdict = EnforcementVerdict.VERIFIED_ACTIVE,
+          wifiStayedConnected = wifiContinuous && isCurrentlyAssociated,
+          unrelatedClientIntact = unrelatedIntact,
+          hotspotContinuedRunning = hotspotContinuous,
+          platformConfirmedPaused = false,
+          observedTrafficBytesDelta = bytesDelta,
+          nativePausedObservedAtMs = nativePausedObservedAtMs,
+          trafficStallObservedAtMs = trafficStallObservedAtMs,
+          observedAtMs = lastSnapshot.observedAtMs,
+          summary =
+            if (wifiContinuous && isCurrentlyAssociated) {
+              "Verified: $normalizedTarget stayed Wi-Fi connected and platform reported Sharing Active."
+            } else {
+              "Platform readback confirmed Sharing Active for $normalizedTarget (client currently offline)."
+            },
+        )
+      // Case 3: Client is offline/disconnected and native readback did not confirm the desired state.
+      !isCurrentlyAssociated || !wifiContinuous ->
+        PauseVerificationOutcome(
+          finalState = PauseObservedState.UNVERIFIED_DISCONNECTED,
+          operationStatus = OperationStatus.APPLIED,
+          connectivityStatus = ConnectivityVerificationStatus.WIFI_DISCONNECTED,
+          enforcementVerdict = EnforcementVerdict.APPLIED_UNVERIFIED,
           wifiStayedConnected = false,
           unrelatedClientIntact = unrelatedIntact,
           hotspotContinuedRunning = hotspotContinuous,
@@ -276,30 +324,21 @@ class VerificationMonitor(
           observedTrafficBytesDelta = bytesDelta,
           nativePausedObservedAtMs = nativePausedObservedAtMs,
           trafficStallObservedAtMs = trafficStallObservedAtMs,
-          summary = "Client $normalizedTarget lost Wi-Fi association during ${if (pause) "PAUSE" else "RESUME"}; Pause Sharing must preserve Wi-Fi.",
+          observedAtMs = lastSnapshot.observedAtMs,
+          summary =
+            if (pause) {
+              "Policy saved and Pause Sharing invoked, but $normalizedTarget is Wi-Fi disconnected (platformPaused=$platformPaused); verification will resume on reconnect."
+            } else {
+              "Allowed intent persisted and Resume Sharing invoked while $normalizedTarget is offline (platformPaused=$platformPaused); waiting for client reconnect to confirm access."
+            },
         )
-      pause && platformPaused == true ->
+      // Case 4: Client stayed connected on Wi-Fi, yet platform readback explicitly contradicts requested state.
+      pause && platformPaused == false ->
         PauseVerificationOutcome(
-          finalState = PauseObservedState.PAUSED_VERIFIED,
-          operationStatus = OperationStatus.VERIFIED,
+          finalState = PauseObservedState.NATIVE_NOT_PAUSED,
+          operationStatus = OperationStatus.APPLIED,
           connectivityStatus = connectivityStatus,
-          enforcementVerdict = EnforcementVerdict.VERIFIED_PAUSED,
-          wifiStayedConnected = true,
-          unrelatedClientIntact = unrelatedIntact,
-          hotspotContinuedRunning = hotspotContinuous,
-          platformConfirmedPaused = true,
-          observedTrafficBytesDelta = bytesDelta,
-          nativePausedObservedAtMs = nativePausedObservedAtMs,
-          trafficStallObservedAtMs = trafficStallObservedAtMs,
-          summary = "Verified: $normalizedTarget remained Wi-Fi connected and platform reported Sharing Paused while other clients stayed unaffected" +
-            (bytesDelta?.let { " (observed byte delta=$it B)." } ?: "."),
-        )
-      !pause && platformPaused == false ->
-        PauseVerificationOutcome(
-          finalState = PauseObservedState.SHARING_ACTIVE,
-          operationStatus = OperationStatus.VERIFIED,
-          connectivityStatus = connectivityStatus,
-          enforcementVerdict = EnforcementVerdict.VERIFIED_ACTIVE,
+          enforcementVerdict = EnforcementVerdict.NOT_ENFORCED,
           wifiStayedConnected = true,
           unrelatedClientIntact = unrelatedIntact,
           hotspotContinuedRunning = hotspotContinuous,
@@ -307,8 +346,28 @@ class VerificationMonitor(
           observedTrafficBytesDelta = bytesDelta,
           nativePausedObservedAtMs = nativePausedObservedAtMs,
           trafficStallObservedAtMs = trafficStallObservedAtMs,
-          summary = "Verified: $normalizedTarget remained Wi-Fi connected and platform reported Sharing Active without reconnecting.",
+          observedAtMs = lastSnapshot.observedAtMs,
+          summary =
+            "Policy saved and API invoked, but platform readback for connected client $normalizedTarget still reports paused=false (contradiction).",
         )
+      !pause && platformPaused == true ->
+        PauseVerificationOutcome(
+          finalState = PauseObservedState.PAUSED_VERIFIED,
+          operationStatus = OperationStatus.APPLIED,
+          connectivityStatus = connectivityStatus,
+          enforcementVerdict = EnforcementVerdict.NOT_ENFORCED,
+          wifiStayedConnected = true,
+          unrelatedClientIntact = unrelatedIntact,
+          hotspotContinuedRunning = hotspotContinuous,
+          platformConfirmedPaused = true,
+          observedTrafficBytesDelta = bytesDelta,
+          nativePausedObservedAtMs = nativePausedObservedAtMs,
+          trafficStallObservedAtMs = trafficStallObservedAtMs,
+          observedAtMs = lastSnapshot.observedAtMs,
+          summary =
+            "Desired ALLOW saved and Resume invoked, but platform readback for $normalizedTarget still reports paused=true; check Samsung Hotspot UI.",
+        )
+      // Case 5: Client stayed connected on Wi-Fi and platform getter is unavailable / null.
       else ->
         PauseVerificationOutcome(
           finalState = PauseObservedState.CALL_SUCCEEDED_PAUSE_UNVERIFIED,
@@ -322,9 +381,10 @@ class VerificationMonitor(
           observedTrafficBytesDelta = bytesDelta,
           nativePausedObservedAtMs = nativePausedObservedAtMs,
           trafficStallObservedAtMs = trafficStallObservedAtMs,
+          observedAtMs = lastSnapshot.observedAtMs,
           summary =
             "API call applied and $normalizedTarget stayed Wi-Fi connected (hotspot intact=$hotspotContinuous), " +
-              "telemetry paused=$platformPaused (expected=$pause, byteDelta=${bytesDelta ?: "?"} B); verify internet connectivity on client.",
+              "telemetry paused=$platformPaused (expected=$pause, byteDelta=${bytesDelta ?: "?"} B); verification deferred.",
         )
     }
   }

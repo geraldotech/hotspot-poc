@@ -10,11 +10,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.HotspotScreen
 import com.example.ui.HotspotViewModel
@@ -41,6 +45,7 @@ class MainActivity : ComponentActivity() {
         val usageSummaryReport by viewModel.usageSummaryReport.collectAsStateWithLifecycle()
         val selectedClientReport by viewModel.selectedClientReport.collectAsStateWithLifecycle()
         val reportsLoading by viewModel.reportsLoading.collectAsStateWithLifecycle()
+        val dnsDomainFeedback by viewModel.dnsDomainFeedback.collectAsStateWithLifecycle()
         var wifiPermGranted by remember {
           mutableStateOf(
             ContextCompat.checkSelfPermission(this, requiredWifiPerm) ==
@@ -75,6 +80,17 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner) {
+          val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+              viewModel.refreshSchedulePrecision()
+            }
+          }
+          lifecycleOwner.lifecycle.addObserver(observer)
+          onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
         HotspotScreen(
           state = uiState,
           wifiPermissionGranted = wifiPermGranted,
@@ -83,6 +99,10 @@ class MainActivity : ComponentActivity() {
           onRequestShizukuPermission = viewModel::requestShizukuPermission,
           onPauseClient = viewModel::requestPauseClient,
           onResumeClient = viewModel::requestResumeClient,
+          onAllowReconnect = viewModel::requestAllowReconnect,
+          onSaveClientSchedules = viewModel::saveClientSchedules,
+          onDeleteClientSchedules = viewModel::deleteClientSchedules,
+          onOverrideClientSchedule = viewModel::overrideClientSchedule,
           onTestNativeClientLimit = viewModel::requestTestNativeClientLimit,
           onRefreshGlobalQuota = viewModel::refreshGlobalQuota,
           onTestGlobalQuota = viewModel::requestTestGlobalQuota,
@@ -114,12 +134,31 @@ class MainActivity : ComponentActivity() {
           onSetMasterPassword = viewModel::setMasterPassword,
           onClearMasterPassword = viewModel::clearMasterPassword,
           onSaveDefaultSettings = viewModel::updateDefaultSettings,
+          onUpdateLimitEnforcementMode = viewModel::updateLimitEnforcementMode,
           usageSummaryReport = usageSummaryReport,
           selectedClientReport = selectedClientReport,
           reportsLoading = reportsLoading,
           onLoadUsageReports = viewModel::loadUsageReports,
           onExportClientCsv = viewModel::exportClientUsageCsv,
           onExportClientJson = viewModel::exportClientUsageJson,
+          dnsDomainFeedback = dnsDomainFeedback,
+          onClearDnsDomainFeedback = viewModel::clearDnsDomainFeedback,
+          onRefreshHostDevice = viewModel::refreshHostDevice,
+          onProbeDnsDomainCapabilities = viewModel::probeDnsDomainCapabilities,
+          onSaveDnsConfig = viewModel::updateDnsConfig,
+          onRestoreSystemDns = viewModel::restoreSystemDns,
+          onRunDnsTest = viewModel::runDnsTest,
+          onSetGlobalDomainBlocking = viewModel::setGlobalDomainBlocking,
+          onAddDomainRule = viewModel::addDomainRule,
+          onUpdateDomainRule = viewModel::updateDomainRule,
+          onDeleteDomainRule = viewModel::deleteDomainRule,
+          onExportDomainRulesJson = viewModel::exportDomainRulesJson,
+          onImportDomainRulesJson = viewModel::importDomainRulesJson,
+          onStartDomainEnforcement = viewModel::startDomainEnforcement,
+          onStopDomainEnforcement = viewModel::stopDomainEnforcement,
+          onSetDomainEventLoggingOptIn = viewModel::setDomainEventLoggingOptIn,
+          onClearDomainEvents = viewModel::clearDomainEvents,
+          onExportDomainEventsJson = viewModel::exportDomainEventsJson,
         )
       }
     }

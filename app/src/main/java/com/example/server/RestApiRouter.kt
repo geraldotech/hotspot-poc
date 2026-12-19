@@ -4,13 +4,13 @@ import android.content.Context
 import com.example.BuildConfig
 import com.example.logging.StructuredDiagnosticLogger
 import com.example.model.AppAboutInfoProvider
-import com.example.model.ClientPolicyRecord
-import com.example.model.HotspotUiState
-import com.example.model.TestClient
-import com.example.model.UserServiceState
+import com.example.model.LimitEnforcementMode
 import com.example.policy.HotspotPolicyBackend
 import com.example.policy.PolicyMutationResult
+import com.example.policy.ScheduleMutationResult
 import com.example.reporting.UsageReportRepository
+import com.example.schedule.ScheduleEvaluator
+import com.example.schedule.ScheduleWindow
 import com.example.security.BrowserSessionManager
 import com.example.security.MasterPasswordAuthResult
 import com.example.security.MasterPasswordManager
@@ -21,6 +21,7 @@ import com.example.security.VerifiedBrowserSession
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
@@ -238,13 +239,46 @@ class RestApiRouter(
       // GET /api/v1/status
       segments.size == 3 && segments[2] == "status" -> {
         if (method != "GET") methodNotAllowed(listOf("GET"), requestId, nowMs)
-        else okResponse(buildStatusJson(backend.currentSnapshot(), requestId, nowMs), authenticated = true)
+        else okResponse(
+          RestApiJsonMapper.buildStatusJson(
+            state = backend.currentSnapshot(),
+            requestId = requestId,
+            nowMs = nowMs,
+            dashboardBundled =
+              (webAssetProvider?.invoke("index.html") != null) || !dashboardHtmlProvider().isNullOrBlank(),
+            masterPasswordConfigured = masterPasswordManager?.isConfigured() == true,
+          ),
+          authenticated = true,
+        )
       }
 
       // GET /api/v1/clients
       segments.size == 3 && segments[2] == "clients" -> {
         if (method != "GET") methodNotAllowed(listOf("GET"), requestId, nowMs)
-        else okResponse(buildClientsListJson(backend.currentSnapshot(), requestId, nowMs), authenticated = true)
+        else okResponse(
+          RestApiJsonMapper.buildClientsListJson(backend.currentSnapshot(), requestId, nowMs),
+          authenticated = true,
+        )
+      }
+
+      // GET /api/v1/settings/enforcement-mode & PUT /api/v1/settings/enforcement-mode
+      segments.size == 4 && segments[2] == "settings" && segments[3] == "enforcement-mode" -> {
+        when (method) {
+          "GET" -> {
+            val res = backend.currentSnapshot().limitEnforcement
+            okResponse(
+              JSONObject()
+                .put("ok", true)
+                .put("request_id", requestId)
+                .put("timestamp_ms", nowMs)
+                .put("limit_enforcement", RestApiJsonMapper.limitEnforcementToJson(res))
+                .toString(),
+              authenticated = true,
+            )
+          }
+          "PUT" -> handlePutEnforcementMode(req, requestId, nowMs)
+          else -> methodNotAllowed(listOf("GET", "PUT"), requestId, nowMs)
+        }
       }
 
       // GET /api/v1/about
@@ -305,7 +339,7 @@ class RestApiRouter(
               .put("ok", true)
               .put("request_id", requestId)
               .put("timestamp_ms", nowMs)
-              .put("client", clientToJson(client))
+              .put("client", RestApiJsonMapper.clientToJson(client, nowMs))
               .toString(),
             authenticated = true,
           )
@@ -321,7 +355,7 @@ class RestApiRouter(
             else {
               val client = backend.findKnownClient(mac) ?: return clientNotFoundError(mac, requestId, nowMs)
               val pol = backend.getPolicyRecord(mac)
-              okResponse(buildClientUsageJson(client, pol, requestId, nowMs), authenticated = true)
+              okResponse(RestApiJsonMapper.buildClientUsageJson(client, pol, requestId, nowMs), authenticated = true)
             }
           }
           "policy" -> {
@@ -330,13 +364,32 @@ class RestApiRouter(
                 val client = backend.findKnownClient(mac)
                 val pol = backend.getPolicyRecord(mac)
                 if (client == null && pol == null) return clientNotFoundError(mac, requestId, nowMs)
-                okResponse(buildClientPolicyJson(mac, client, pol, requestId, nowMs), authenticated = true)
+                val schedules = backend.getClientSchedules(mac)
+                okResponse(
+                  RestApiJsonMapper.buildClientPolicyJson(mac, client, pol, requestId, nowMs, schedules),
+                  authenticated = true,
+                )
               }
               "PUT" -> handlePutPolicy(mac, req, idempotencyHeader, requestId, nowMs)
               "DELETE" -> {
                 val res = backend.resetClientPolicyByMac(mac, "REST:${req.remoteIp}", idempotencyHeader)
                 mutationToHttpResponse(res, requestId, nowMs)
               }
+              else -> methodNotAllowed(listOf("GET", "PUT", "DELETE"), requestId, nowMs)
+            }
+          }
+          "schedules" -> {
+            when (method) {
+              "GET" -> {
+                val summary = backend.getClientScheduleSummary(mac)
+                val windows = backend.getClientSchedules(mac)
+                okResponse(
+                  RestApiJsonMapper.buildClientSchedulesJson(mac, summary, windows, requestId, nowMs),
+                  authenticated = true,
+                )
+              }
+              "PUT" -> handlePutClientSchedules(mac, req, idempotencyHeader, requestId, nowMs)
+              "DELETE" -> handleDeleteClientSchedules(mac, req, idempotencyHeader, requestId, nowMs)
               else -> methodNotAllowed(listOf("GET", "PUT", "DELETE"), requestId, nowMs)
             }
           }
@@ -347,6 +400,10 @@ class RestApiRouter(
           "resume" -> {
             if (method != "POST") methodNotAllowed(listOf("POST"), requestId, nowMs)
             else handlePauseOrResume(mac, pause = false, req = req, idempotencyHeader = idempotencyHeader, requestId = requestId, nowMs = nowMs)
+          }
+          "allow-reconnect" -> {
+            if (method != "POST") methodNotAllowed(listOf("POST"), requestId, nowMs)
+            else handleAllowReconnect(mac, req, idempotencyHeader, requestId, nowMs)
           }
           "credits" -> {
             if (method != "POST") methodNotAllowed(listOf("POST"), requestId, nowMs)
@@ -376,11 +433,39 @@ class RestApiRouter(
         }
       }
 
+      // POST /api/v1/clients/{mac}/schedules/override
+      segments.size == 6 && segments[2] == "clients" && segments[4] == "schedules" && segments[5] == "override" -> {
+        val mac = validateMacOrNull(segments[3]) ?: return invalidMacError(segments[3], requestId, nowMs)
+        if (method != "POST") methodNotAllowed(listOf("POST"), requestId, nowMs)
+        else handleOverrideClientSchedule(mac, req, idempotencyHeader, requestId, nowMs)
+      }
+
       // POST /api/v1/clients/{mac}/policy/reset
       segments.size == 6 && segments[2] == "clients" && segments[4] == "policy" && segments[5] == "reset" -> {
         val mac = validateMacOrNull(segments[3]) ?: return invalidMacError(segments[3], requestId, nowMs)
         if (method != "POST") methodNotAllowed(listOf("POST"), requestId, nowMs)
         else handleResetClientPolicy(mac, req, idempotencyHeader, requestId, nowMs)
+      }
+
+      // v0.12 DNS, Domain Filtering, and Host Device endpoints
+      segments[2] == "dns" || segments[2] == "domains" || segments[2] == "server" -> {
+        DnsDomainRestHandler.handleRoute(
+          segments = segments,
+          method = method,
+          queryString = queryString,
+          req = req,
+          backend = backend,
+          requestId = requestId,
+          nowMs = nowMs,
+        ) ?: errorResponse(
+          statusCode = 404,
+          statusText = "Not Found",
+          code = "NOT_FOUND",
+          message = "Unknown endpoint: $pathOnly",
+          requestId = requestId,
+          nowMs = nowMs,
+          authenticated = true,
+        )
       }
 
       else ->
@@ -687,6 +772,207 @@ class RestApiRouter(
     return mutationToHttpResponse(res, requestId, nowMs)
   }
 
+  private suspend fun handleAllowReconnect(
+    mac: String,
+    req: HttpRequestData,
+    idempotencyHeader: String?,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData {
+    val obj =
+      if (req.body.isBlank()) JSONObject()
+      else parseJsonObjectOrNull(req.body) ?: return invalidJsonError(requestId, nowMs)
+    val opId = extractOperationId(idempotencyHeader, obj)
+    val res = backend.allowOfflineReconnect(mac, "REST:${req.remoteIp}", opId)
+    return mutationToHttpResponse(res, requestId, nowMs)
+  }
+
+  private suspend fun handlePutClientSchedules(
+    mac: String,
+    req: HttpRequestData,
+    idempotencyHeader: String?,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData {
+    if (req.body.isBlank()) {
+      return errorResponse(
+        statusCode = 400,
+        statusText = "Bad Request",
+        code = "MISSING_BODY",
+        message = "JSON body is required with 'schedules' array or single schedule object.",
+        requestId = requestId,
+        nowMs = nowMs,
+        authenticated = true,
+      )
+    }
+    val obj = parseJsonObjectOrNull(req.body) ?: return invalidJsonError(requestId, nowMs)
+    val opId = extractOperationId(idempotencyHeader, obj)
+
+    val rawArray =
+      when {
+        obj.has("schedules") -> {
+          val arr = obj.optJSONArray("schedules")
+            ?: return unprocessableRangeError("schedules", "must be a JSON array", requestId, nowMs)
+          arr
+        }
+        obj.has("windows") -> {
+          val arr = obj.optJSONArray("windows")
+            ?: return unprocessableRangeError("windows", "must be a JSON array", requestId, nowMs)
+          arr
+        }
+        else -> JSONArray().put(obj)
+      }
+
+    if (rawArray.length() > 16) {
+      return unprocessableRangeError("schedules", "cannot exceed 16 schedule windows per client", requestId, nowMs)
+    }
+
+    val parsedWindows = ArrayList<ScheduleWindow>(rawArray.length())
+    for (i in 0 until rawArray.length()) {
+      val item = rawArray.optJSONObject(i)
+        ?: return unprocessableRangeError("schedules[$i]", "must be a JSON object", requestId, nowMs)
+      val id = item.optString("id", "").trim().ifBlank { "sched-${i + 1}-${mac.takeLast(5).replace(":", "")}" }
+      val enabled = if (item.has("enabled") && !item.isNull("enabled")) {
+        val raw = item.opt("enabled")
+        if (raw !is Boolean) {
+          return unprocessableRangeError("schedules[$i].enabled", "must be boolean", requestId, nowMs)
+        }
+        raw
+      } else {
+        true
+      }
+      val fullDay24h = if (item.has("full_day_24h") && !item.isNull("full_day_24h")) {
+        item.optBoolean("full_day_24h", false)
+      } else {
+        false
+      }
+      val label = item.optString("label", "").trim().take(48)
+      val startTime = item.optString("start_time", "").trim()
+      val endTime = item.optString("end_time", "").trim()
+      val tzRaw = item.optString("timezone", "").trim().ifBlank { TimeZone.getDefault().id }
+      val tzValid = ScheduleEvaluator.normalizeTimezoneId(tzRaw)
+        ?: return unprocessableRangeError("schedules[$i].timezone", "must be a valid IANA timezone id", requestId, nowMs)
+
+      val daysArr = item.optJSONArray("days_of_week")
+      val days = LinkedHashSet<Int>()
+      if (daysArr == null) {
+        return unprocessableRangeError("schedules[$i].days_of_week", "must be a non-empty array of integers 1..7", requestId, nowMs)
+      }
+      for (dIdx in 0 until daysArr.length()) {
+        val rawDay = daysArr.opt(dIdx)
+        val dayNum = (rawDay as? Number)?.toInt() ?: rawDay?.toString()?.toIntOrNull()
+        if (dayNum == null || rawDay is Boolean || dayNum !in 1..7) {
+          return unprocessableRangeError("schedules[$i].days_of_week", "entries must be integers 1..7 (Mon..Sun)", requestId, nowMs)
+        }
+        days.add(dayNum)
+      }
+
+      val overrideUntilMs =
+        if (item.has("override_until_ms") && !item.isNull("override_until_ms")) {
+          item.optLong("override_until_ms", 0L).takeIf { it > 0L }
+        } else {
+          null
+        }
+      val overrideReason = item.optString("override_reason", "").trim().takeIf { it.isNotEmpty() }
+
+      parsedWindows.add(
+        ScheduleWindow(
+          id = id,
+          mac = mac,
+          enabled = enabled,
+          label = label,
+          startTime = startTime,
+          endTime = endTime,
+          fullDay24h = fullDay24h,
+          daysOfWeek = days,
+          timezoneId = tzValid,
+          overrideUntilMs = overrideUntilMs,
+          overrideReason = overrideReason,
+          createdAtMs = item.optLong("created_at_ms", 0L),
+          updatedAtMs = nowMs,
+        ),
+      )
+    }
+
+    val validationErr = ScheduleEvaluator.validateWindows(parsedWindows)
+    if (validationErr != null) {
+      return errorResponse(
+        statusCode = 422,
+        statusText = "Unprocessable Entity",
+        code = validationErr.code,
+        message = validationErr.message,
+        requestId = requestId,
+        nowMs = nowMs,
+        authenticated = true,
+      )
+    }
+
+    val res = backend.putClientSchedules(mac, parsedWindows, "REST:${req.remoteIp}", opId)
+    val windows = backend.getClientSchedules(mac)
+    return scheduleMutationToHttpResponse(res, windows, requestId, nowMs)
+  }
+
+  private suspend fun handleDeleteClientSchedules(
+    mac: String,
+    req: HttpRequestData,
+    idempotencyHeader: String?,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData {
+    val obj =
+      if (req.body.isBlank()) JSONObject()
+      else parseJsonObjectOrNull(req.body) ?: return invalidJsonError(requestId, nowMs)
+    val opId = extractOperationId(idempotencyHeader, obj)
+    val res = backend.deleteClientSchedules(mac, "REST:${req.remoteIp}", opId)
+    val windows = backend.getClientSchedules(mac)
+    return scheduleMutationToHttpResponse(res, windows, requestId, nowMs)
+  }
+
+  private suspend fun handleOverrideClientSchedule(
+    mac: String,
+    req: HttpRequestData,
+    idempotencyHeader: String?,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData {
+    val obj =
+      if (req.body.isBlank()) JSONObject()
+      else parseJsonObjectOrNull(req.body) ?: return invalidJsonError(requestId, nowMs)
+    val opId = extractOperationId(idempotencyHeader, obj)
+    val clear = obj.optBoolean("clear", false)
+    val minutes =
+      if (clear) {
+        null
+      } else if (obj.has("override_minutes") && !obj.isNull("override_minutes")) {
+        val raw = obj.opt("override_minutes")
+        val v = (raw as? Number)?.toInt() ?: raw?.toString()?.toIntOrNull()
+        if (v == null || raw is Boolean || v !in 1..1440) {
+          return unprocessableRangeError("override_minutes", "must be integer between 1 and 1440 minutes", requestId, nowMs)
+        }
+        v
+      } else {
+        60
+      }
+    val reason = obj.optString("reason", "").trim().take(80).takeIf { it.isNotEmpty() }
+    val res = backend.overrideClientSchedule(mac, minutes, reason, "REST:${req.remoteIp}", opId)
+    val windows = backend.getClientSchedules(mac)
+    return scheduleMutationToHttpResponse(res, windows, requestId, nowMs)
+  }
+
+  private fun scheduleMutationToHttpResponse(
+    res: ScheduleMutationResult,
+    windows: List<ScheduleWindow>,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData =
+    HttpResponseData(
+      statusCode = res.httpStatus,
+      statusText = httpStatusText(res.httpStatus),
+      jsonBody = RestApiJsonMapper.scheduleMutationToJson(res, windows, requestId, nowMs),
+      authenticated = true,
+      note = "schedule:${res.clientMac}:${res.httpStatus}",
+    )
+
   private data class ParsedReportRangeQuery(
     val days: Int?,
     val fromDate: String?,
@@ -870,6 +1156,55 @@ class RestApiRouter(
     }
   }
 
+  private suspend fun handlePutEnforcementMode(
+    req: HttpRequestData,
+    requestId: String,
+    nowMs: Long,
+  ): HttpResponseData {
+    if (req.body.isBlank()) {
+      return errorResponse(
+        statusCode = 400,
+        statusText = "Bad Request",
+        code = "MISSING_BODY",
+        message = "JSON body is required with 'mode' ('AUTO', 'SAMSUNG_NATIVE', or 'APP_MANAGED').",
+        requestId = requestId,
+        nowMs = nowMs,
+        authenticated = true,
+      )
+    }
+    val obj = parseJsonObjectOrNull(req.body) ?: return invalidJsonError(requestId, nowMs)
+    if (!obj.has("mode") || obj.isNull("mode")) {
+      return errorResponse(
+        statusCode = 400,
+        statusText = "Bad Request",
+        code = "MISSING_FIELDS",
+        message = "Provide 'mode': 'AUTO', 'SAMSUNG_NATIVE', or 'APP_MANAGED'.",
+        requestId = requestId,
+        nowMs = nowMs,
+        authenticated = true,
+      )
+    }
+    val rawVal = obj.opt("mode")
+    if (rawVal !is String) {
+      return unprocessableRangeError("mode", "must be one of AUTO, SAMSUNG_NATIVE, APP_MANAGED", requestId, nowMs)
+    }
+    val modeName = rawVal.trim().uppercase(Locale.US)
+    val parsedMode =
+      LimitEnforcementMode.entries.firstOrNull { it.wireName == modeName || it.name == modeName }
+        ?: return unprocessableRangeError("mode", "must be one of AUTO, SAMSUNG_NATIVE, APP_MANAGED", requestId, nowMs)
+
+    val resolved = backend.setLimitEnforcementMode(parsedMode, caller = "REST:${req.remoteIp}")
+    return okResponse(
+      JSONObject()
+        .put("ok", true)
+        .put("request_id", requestId)
+        .put("timestamp_ms", nowMs)
+        .put("limit_enforcement", RestApiJsonMapper.limitEnforcementToJson(resolved))
+        .toString(),
+      authenticated = true,
+    )
+  }
+
   private fun mutationToHttpResponse(
     res: PolicyMutationResult,
     requestId: String,
@@ -878,294 +1213,14 @@ class RestApiRouter(
     if (!res.ok && res.errorCode == "CLIENT_NOT_FOUND") {
       return clientNotFoundError(res.clientMac, requestId, nowMs)
     }
-
-    val payload =
-      JSONObject()
-        .put("ok", res.ok)
-        .put("request_id", requestId)
-        .put("timestamp_ms", nowMs)
-        .put("operation_id", res.operationId)
-        .put("idempotency_replayed", res.idempotencyReplayed)
-        .put("client_mac", res.clientMac)
-        .put("policy_version", res.policyVersion)
-        .put("desired_state", res.desiredState.name)
-        .put("policy_saved", res.policySaved.name)
-        .put(
-          "invocation_result",
-          JSONObject()
-            .put("status", res.nativeApiCallStatus.wireName)
-            .put("method", res.nativeMethodInvoked ?: JSONObject.NULL)
-            .put("return_value", res.nativeReturnValue ?: JSONObject.NULL)
-            .put("error", res.nativeError ?: JSONObject.NULL),
-        )
-        .put("observed_native_state", res.observedNativeState.wireName)
-        .put("client_connectivity_verified", res.connectivityVerified.wireName)
-        .put("enforcement_status", res.enforcementVerdict.wireName)
-        .put(
-          "latency_ms",
-          JSONObject()
-            .put("api_call", res.latencyMetrics.apiCallLatencyMs ?: JSONObject.NULL)
-            .put("native_pause_observed", res.latencyMetrics.nativePauseDelayMs ?: JSONObject.NULL)
-            .put("traffic_stall_observed", res.latencyMetrics.apiToTrafficStallMs ?: JSONObject.NULL),
-        )
-        .apply {
-          if (res.errorCode != null) {
-            put(
-              "error",
-              JSONObject()
-                .put("code", res.errorCode)
-                .put("message", res.errorMessage ?: "Operation failed"),
-            )
-          }
-          res.client?.let { put("client", clientToJson(it)) }
-        }
-
     val code = res.httpStatus
-    val statusText = httpStatusText(code)
     return HttpResponseData(
       statusCode = code,
-      statusText = statusText,
-      jsonBody = payload.toString(),
+      statusText = httpStatusText(code),
+      jsonBody = RestApiJsonMapper.mutationToJson(res, requestId, nowMs),
       authenticated = true,
-      note = "${res.enforcementVerdict.wireName} op=${res.operationId.take(8)}",
+      note = "${res.errorCode ?: res.enforcementVerdict.wireName} op=${res.operationId.take(8)}",
     )
-  }
-
-  private fun buildStatusJson(
-    state: HotspotUiState,
-    requestId: String,
-    nowMs: Long,
-  ): String {
-    val totalConsumed =
-      state.clients.sumOf { c ->
-        c.policyRecord?.trackedUsageBytes ?: c.totalBytes ?: 0L
-      }
-    val dashboardBundled =
-      (webAssetProvider?.invoke("index.html") != null) || !dashboardHtmlProvider().isNullOrBlank()
-    return JSONObject()
-      .put("ok", true)
-      .put("request_id", requestId)
-      .put("timestamp_ms", nowMs)
-      .put("app_version", BuildConfig.VERSION_NAME)
-      .put("master_password_configured", masterPasswordManager?.isConfigured() == true)
-      .put("hotspot_state", state.hotspotState.name)
-      .put("upstream_mode", state.upstreamMode.name)
-      .put("hotspot_interface", state.restServer.hotspotInterfaceName ?: JSONObject.NULL)
-      .put("hotspot_interface_ip", state.restServer.hotspotInterfaceIp ?: JSONObject.NULL)
-      .put("auth_modes", JSONArray().put("browser_session_cookie").put("master_password").put("bearer_token"))
-      .put(
-        "shizuku",
-        JSONObject()
-          .put("status", state.shizukuStatus.name)
-          .put("binder_alive", state.shizukuDiagnostics.binderAlive)
-          .put("permission_granted", state.shizukuDiagnostics.permissionGranted)
-          .put("user_service_bound", state.shizukuDiagnostics.userServiceState == UserServiceState.BOUND)
-          .put("execution_uid", state.shizukuDiagnostics.userServiceUid ?: state.environment.executionUid)
-          .put("attribution_package", state.shizukuDiagnostics.attributionPackage),
-      )
-      .put(
-        "native_pause_capability",
-        JSONObject()
-          .put("verdict", state.pauseInvestigation.verdict.name)
-          .put("callable", state.canInvokePauseSharing)
-          .put("preferred_method", state.pauseInvestigation.preferredMethodLabel),
-      )
-      .put(
-        "clients_summary",
-        JSONObject()
-          .put("connected_count", state.clients.count { it.isCurrentlyAssociated })
-          .put("total_known_count", state.clients.size)
-          .put("total_consumed_bytes", totalConsumed),
-      )
-      .put(
-        "rest_server",
-        JSONObject()
-          .put("status", state.restServer.status.name)
-          .put("port", state.restServer.port)
-          .put("bound_port", state.restServer.boundPort ?: JSONObject.NULL)
-          .put("bind_mode", state.restServer.bindMode.name)
-          .put("custom_bind_ip", state.restServer.customBindIp ?: JSONObject.NULL)
-          .put("bound_interface", state.restServer.boundInterface ?: JSONObject.NULL)
-          .put("bound_ip", state.restServer.boundIp ?: JSONObject.NULL)
-          .put("ipv6_disabled", state.restServer.ipv6Disabled)
-          .put("restart_required", state.restServer.restartRequired)
-          .put("active_listeners", JSONArray(state.restServer.activeListeners))
-          .put("reachable_url", state.restServer.reachableUrl ?: JSONObject.NULL)
-          .put("dashboard_url", state.restServer.dashboardUrl ?: JSONObject.NULL)
-          .put(
-            "access_urls",
-            JSONObject()
-              .put("localhost", state.restServer.localhostAccessUrl ?: JSONObject.NULL)
-              .put("hotspot", state.restServer.hotspotAccessUrl ?: JSONObject.NULL)
-              .put("tailscale", state.restServer.tailscaleAccessUrl ?: JSONObject.NULL),
-          )
-          .put("tailscale_interface", state.restServer.tailscaleInterfaceName ?: JSONObject.NULL)
-          .put("tailscale_ip", state.restServer.tailscaleIp ?: JSONObject.NULL)
-          .put("tailscale_active_without_kernel_ip", state.restServer.tailscaleActiveWithoutKernelIp)
-          .put("tailscale_status_note", state.restServer.tailscaleStatusNote)
-          .put("dashboard_bundled", dashboardBundled)
-          .put("cors_enabled", state.restServer.allowedCorsOrigins.isNotEmpty())
-          .put("browser_sessions_count", state.restServer.activeBrowserSessions.size)
-          .put("pending_pairings_count", state.restServer.pendingPairings.size)
-          .put(
-            "uptime_ms",
-            state.restServer.startedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L,
-          ),
-      )
-      .toString()
-  }
-
-  private fun buildClientsListJson(
-    state: HotspotUiState,
-    requestId: String,
-    nowMs: Long,
-  ): String {
-    val arr = JSONArray()
-    state.clients.forEach { arr.put(clientToJson(it)) }
-    return JSONObject()
-      .put("ok", true)
-      .put("request_id", requestId)
-      .put("timestamp_ms", nowMs)
-      .put("count", arr.length())
-      .put("connected_count", state.clients.count { it.isCurrentlyAssociated })
-      .put("clients", arr)
-      .toString()
-  }
-
-  private fun buildClientUsageJson(
-    client: TestClient,
-    pol: ClientPolicyRecord?,
-    requestId: String,
-    nowMs: Long,
-  ): String {
-    val consumed = pol?.trackedUsageBytes ?: client.totalBytes
-    val remainingBytes = pol?.remainingQuotaBytes
-    val remainingSec =
-      pol?.expiresAtMs?.let { exp -> ((exp - nowMs) / 1000L).coerceAtLeast(0L) }
-    val counterAvailable =
-      client.totalBytes != null || pol?.trackedUsageBytes != null
-
-    return JSONObject()
-      .put("ok", true)
-      .put("request_id", requestId)
-      .put("timestamp_ms", nowMs)
-      .put("mac", client.associationMac)
-      .put("device_name", client.label)
-      .put("custom_name", client.customName ?: JSONObject.NULL)
-      .put("detected_name", client.detectedName ?: JSONObject.NULL)
-      .put("operational_status", client.operationalStatus.wireName)
-      .put("operational_label", client.operationalStatus.label)
-      .put("counter_available", counterAvailable)
-      .put("telemetry_source", client.telemetrySource)
-      .put("consumed_bytes", consumed ?: JSONObject.NULL)
-      .put("raw_tx_bytes", client.txBytes ?: JSONObject.NULL)
-      .put("raw_rx_bytes", client.rxBytes ?: JSONObject.NULL)
-      .put("raw_total_bytes", client.totalBytes ?: JSONObject.NULL)
-      .put("baseline_bytes", pol?.quotaStartBytes ?: JSONObject.NULL)
-      .put("quota_baseline_bytes", pol?.quotaStartBytes ?: JSONObject.NULL)
-      .put("accumulated_before_reset_bytes", pol?.accumulatedBytesBeforeReset ?: 0L)
-      .put("counter_reset_count", pol?.counterResetCount ?: 0)
-      .put("desired_quota_mb", pol?.policyQuotaMb ?: JSONObject.NULL)
-      .put("policy_quota_mb", pol?.policyQuotaMb ?: JSONObject.NULL)
-      .put("bonus_credit_mb", pol?.bonusCreditMb ?: 0L)
-      .put("effective_quota_mb", pol?.dataQuotaMb ?: JSONObject.NULL)
-      .put("remaining_quota_bytes", remainingBytes ?: JSONObject.NULL)
-      .put(
-        "remaining_quota_mb",
-        remainingBytes?.let { (it / (1024L * 1024L)) } ?: JSONObject.NULL,
-      )
-      .put("remaining_time_seconds", remainingSec ?: JSONObject.NULL)
-      .toString()
-  }
-
-  private fun buildClientPolicyJson(
-    mac: String,
-    client: TestClient?,
-    pol: ClientPolicyRecord?,
-    requestId: String,
-    nowMs: Long,
-  ): String {
-    val effective = pol ?: ClientPolicyRecord(mac = mac, label = client?.label ?: "")
-    val remainingSec =
-      effective.expiresAtMs?.let { exp -> ((exp - nowMs) / 1000L).coerceAtLeast(0L) }
-    return JSONObject()
-      .put("ok", true)
-      .put("request_id", requestId)
-      .put("timestamp_ms", nowMs)
-      .put("mac", mac)
-      .put("device_name", client?.label ?: effective.label)
-      .put("custom_name", client?.customName ?: JSONObject.NULL)
-      .put("detected_name", client?.detectedName ?: effective.detectedName ?: JSONObject.NULL)
-      .put("policy_version", effective.policyVersion)
-      .put("desired_state", effective.desiredSharing.name)
-      .put("operational_status", client?.operationalStatus?.wireName ?: "unknown")
-      .put("operational_label", client?.operationalStatus?.label ?: "Unknown")
-      .put("enabled", effective.desiredSharing.name == "ACTIVE" && !effective.isExpired)
-      .put("desired_reason", effective.desiredReason)
-      .put("desired_quota_mb", effective.policyQuotaMb ?: JSONObject.NULL)
-      .put("policy_quota_mb", effective.policyQuotaMb ?: JSONObject.NULL)
-      .put("policy_time_minutes", effective.policyTimeMinutes ?: JSONObject.NULL)
-      .put("bonus_credit_mb", effective.bonusCreditMb)
-      .put("bonus_credit_minutes", effective.bonusCreditMinutes)
-      .put("effective_quota_mb", effective.dataQuotaMb ?: JSONObject.NULL)
-      .put("effective_time_minutes", effective.timeLimitMinutes ?: JSONObject.NULL)
-      .put("quota_baseline_bytes", effective.quotaStartBytes ?: JSONObject.NULL)
-      .put("consumed_bytes", effective.trackedUsageBytes)
-      .put("remaining_quota_bytes", effective.remainingQuotaBytes ?: JSONObject.NULL)
-      .put("expires_at_ms", effective.expiresAtMs ?: JSONObject.NULL)
-      .put("remaining_time_seconds", remainingSec ?: JSONObject.NULL)
-      .put("is_expired", effective.isExpired)
-      .put("expired_reason", effective.expiredReason ?: JSONObject.NULL)
-      .put("credit_renewal_count", effective.creditRenewalCount)
-      .put("updated_at_ms", effective.updatedAtMs)
-      .toString()
-  }
-
-  private fun clientToJson(client: TestClient): JSONObject {
-    val pol = client.policyRecord
-    val nowMs = System.currentTimeMillis()
-    val remainingSec = pol?.expiresAtMs?.let { ((it - nowMs) / 1000L).coerceAtLeast(0L) }
-    return JSONObject()
-      .put("mac", client.associationMac)
-      .put("device_name", client.label)
-      .put("custom_name", client.customName ?: JSONObject.NULL)
-      .put("detected_name", client.detectedName ?: pol?.detectedName ?: JSONObject.NULL)
-      .put("ip_address", client.ipAddress ?: JSONObject.NULL)
-      .put("wifi_associated", client.isCurrentlyAssociated)
-      .put("discovery_source", client.discoverySource)
-      .put("desired_state", client.desiredSharing.name)
-      .put("operational_status", client.operationalStatus.wireName)
-      .put("operational_label", client.operationalStatus.label)
-      .put("policy_version", pol?.policyVersion ?: 1L)
-      .put("native_api_call_status", client.nativeApiCallStatus.wireName)
-      .put("observed_native_state", client.pauseState.wireName)
-      .put("connectivity_verified", client.connectivityStatus.wireName)
-      .put("enforcement_status", client.enforcementVerdict.wireName)
-      .put("consumed_bytes", pol?.trackedUsageBytes ?: client.totalBytes ?: JSONObject.NULL)
-      .put("raw_total_bytes", client.totalBytes ?: JSONObject.NULL)
-      .put("baseline_bytes", pol?.quotaStartBytes ?: JSONObject.NULL)
-      .put("quota_baseline_bytes", pol?.quotaStartBytes ?: JSONObject.NULL)
-      .put("desired_quota_mb", pol?.policyQuotaMb ?: JSONObject.NULL)
-      .put("policy_quota_mb", pol?.policyQuotaMb ?: JSONObject.NULL)
-      .put("policy_time_minutes", pol?.policyTimeMinutes ?: JSONObject.NULL)
-      .put("bonus_credit_mb", pol?.bonusCreditMb ?: 0L)
-      .put("bonus_credit_minutes", pol?.bonusCreditMinutes ?: 0)
-      .put("effective_quota_mb", pol?.dataQuotaMb ?: JSONObject.NULL)
-      .put("effective_time_minutes", pol?.timeLimitMinutes ?: JSONObject.NULL)
-      .put("remaining_quota_bytes", pol?.remainingQuotaBytes ?: JSONObject.NULL)
-      .put("remaining_time_seconds", remainingSec ?: JSONObject.NULL)
-      .put("is_expired", pol?.isExpired ?: false)
-      .put("expired_reason", pol?.expiredReason ?: JSONObject.NULL)
-      .put(
-        "latency_ms",
-        JSONObject()
-          .put("api_call", client.latencyMetrics.apiCallLatencyMs ?: JSONObject.NULL)
-          .put("native_pause_observed", client.latencyMetrics.nativePauseDelayMs ?: JSONObject.NULL)
-          .put("quota_to_api", client.latencyMetrics.quotaToApiDelayMs ?: JSONObject.NULL)
-          .put("api_to_traffic_stall", client.latencyMetrics.apiToTrafficStallMs ?: JSONObject.NULL),
-      )
-      .put("telemetry_source", client.telemetrySource)
-      .put("last_seen_at_ms", client.lastSeenAtMs)
   }
 
   private fun validateMacOrNull(raw: String): String? {
@@ -1334,6 +1389,7 @@ class RestApiRouter(
         LinkedHashMap<String, String>().apply {
           put("Referrer-Policy", "no-referrer")
           put("X-Frame-Options", "DENY")
+          put("Cache-Control", "no-cache, must-revalidate")
           if (asset.contentType.startsWith("text/html")) {
             put(
               "Content-Security-Policy",
@@ -1875,6 +1931,7 @@ class RestApiRouter(
     when (code) {
       200 -> "OK"
       201 -> "Created"
+      202 -> "Accepted"
       204 -> "No Content"
       400 -> "Bad Request"
       401 -> "Unauthorized"

@@ -22,8 +22,8 @@ import androidx.compose.material.icons.filled.Api
 import androidx.compose.material.icons.filled.DataUsage
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material.icons.filled.WifiTetheringOff
 import androidx.compose.material3.Button
@@ -60,18 +60,70 @@ fun HomeTabContent(
   onStopServer: () -> Unit,
   onNavigateToClients: () -> Unit,
   onNavigateToServer: () -> Unit,
-  onNavigateToSettings: () -> Unit,
+  onNavigateToSettings: () -> Unit = {},
 ) {
+  val hasAnyKnownCounter =
+    state.clients.any { c -> c.policyRecord?.trackedUsageBytes != null || c.totalBytes != null }
   val totalConsumedBytes =
     state.clients.sumOf { c -> c.policyRecord?.trackedUsageBytes ?: c.totalBytes ?: 0L }
   val connectedCount = state.clients.count { it.isCurrentlyAssociated }
+  val shizukuOk = state.shizukuStatus == ShizukuStatus.AUTHORIZED_CONNECTED
 
   LazyColumn(
     modifier = Modifier.fillMaxSize().testTag("home_tab_list"),
     contentPadding = PaddingValues(16.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
-    // Hero Hotspot Card with subtle RF gradient
+    // Actionable compact Shizuku warning banner (only when action is needed; full bridge card lives in Server)
+    if (!shizukuOk) {
+      item {
+        Surface(
+          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth().testTag("home_shizuku_alert_banner"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+              )
+              Column {
+                Text(
+                  text = "Shizuku: ${state.shizukuStatus.label}",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.testTag("shizuku_status_badge"),
+                )
+                Text(
+                  text = "Authorize Shizuku to read clients and enforce Samsung Pause Sharing.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+              }
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(
+              onClick = onRequestShizukuPermission,
+              modifier = Modifier.testTag("authorize_shizuku_button"),
+            ) {
+              Text("Authorize")
+            }
+          }
+        }
+      }
+    }
+
+    // Hero Hotspot Card
     item {
       val isRunning = state.hotspotState == HotspotRuntimeState.RUNNING
       val heroGradient =
@@ -215,7 +267,7 @@ fun HomeTabContent(
       }
     }
 
-    // Two-column KPI Metric Row (Per-client counters only; never hotspot-wide global counter)
+    // Two-column KPI Metric Row (Non-redundant Online Devices & Cycle Consumption)
     item {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -244,14 +296,14 @@ fun HomeTabContent(
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(18.dp),
               )
-              Text("Clients", style = MaterialTheme.typography.labelLarge)
+              Text("Online Devices", style = MaterialTheme.typography.labelLarge)
             }
             Text(
-              text = "$connectedCount active",
+              text = "$connectedCount online",
               style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-              text = "${state.clients.size} tracked total",
+              text = "${state.clients.size} tracked",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -278,14 +330,19 @@ fun HomeTabContent(
                 tint = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.size(18.dp),
               )
-              Text("Client Traffic", style = MaterialTheme.typography.labelLarge)
+              Text("Cycle Usage", style = MaterialTheme.typography.labelLarge)
             }
+            val usageDisplay =
+              if (state.clients.isNotEmpty() && !hasAnyKnownCounter) "Unavailable"
+              else formatBytes(totalConsumedBytes)
             Text(
-              text = formatBytes(totalConsumedBytes),
+              text = usageDisplay,
               style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-              text = "Per-client counter sum",
+              text =
+                if (state.clients.isNotEmpty() && !hasAnyKnownCounter) "Counter N/A (not confirmed)"
+                else "Per-client counter sum",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -427,68 +484,6 @@ fun HomeTabContent(
               modifier = Modifier.weight(1f).testTag("home_open_server_tab_button"),
             ) {
               Text("Configure")
-            }
-          }
-        }
-      }
-    }
-
-    // Compact Shizuku Bridge Card
-    item {
-      val shizukuOk = state.shizukuStatus == ShizukuStatus.AUTHORIZED_CONNECTED
-      Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().testTag("home_shizuku_summary_card"),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Icon(Icons.Filled.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-              Text("Privileged Bridge", style = MaterialTheme.typography.titleMedium)
-            }
-            StatusPill(
-              text = state.shizukuStatus.label,
-              containerColor =
-                if (shizukuOk) MaterialTheme.colorScheme.secondaryContainer
-                else MaterialTheme.colorScheme.errorContainer,
-              contentColor =
-                if (shizukuOk) MaterialTheme.colorScheme.onSecondaryContainer
-                else MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.testTag("shizuku_status_badge"),
-            )
-          }
-          val diag = state.shizukuDiagnostics
-          Text(
-            text =
-              "UserService: ${diag.userServiceState.label} · Execution UID: ${diag.userServiceUid ?: state.environment.executionUid} (${diag.attributionPackage})",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          if (!shizukuOk) {
-            Button(
-              onClick = onRequestShizukuPermission,
-              modifier = Modifier.fillMaxWidth().testTag("authorize_shizuku_button"),
-            ) {
-              Text(stringResource(R.string.action_authorize_shizuku))
-            }
-          } else {
-            OutlinedButton(
-              onClick = onNavigateToSettings,
-              modifier = Modifier.fillMaxWidth(),
-            ) {
-              Text("Open Settings & Diagnostics")
             }
           }
         }

@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.hotspotpoc.kxmpzq"
     minSdk = 24
     targetSdk = 36
-    versionCode = 10
-    versionName = "0.10"
+    versionCode = 13
+    versionName = "0.13"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

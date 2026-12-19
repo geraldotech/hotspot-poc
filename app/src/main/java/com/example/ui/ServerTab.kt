@@ -24,13 +24,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Api
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -39,7 +42,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -65,9 +68,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.device.HostDeviceDiagnostics
+import com.example.model.AppAboutInfoProvider
+import com.example.model.HotspotUiState
 import com.example.model.RestBindMode
 import com.example.model.RestServerStatus
 import com.example.model.RestServerUiState
+import com.example.model.ShizukuDiagnostics
+import com.example.model.ShizukuStatus
 import com.example.security.MasterPasswordManager
 import com.example.server.CorsOriginValidator
 import com.example.server.LocalNetworkResolver
@@ -86,6 +94,7 @@ fun ServerTabContent(
     selectedInterfaceName: String?,
     allowedCorsOrigins: List<String>?,
     customBindIp: String?,
+    selectedInterfaceAddresses: List<String>?,
   ) -> Unit,
   onRotateToken: () -> Unit,
   onRevokeToken: () -> Unit,
@@ -96,6 +105,11 @@ fun ServerTabContent(
   onRevokeAllSessions: () -> Unit = {},
   onSetMasterPassword: (String) -> Result<Unit> = { Result.success(Unit) },
   onClearMasterPassword: () -> Unit = {},
+  state: HotspotUiState? = null,
+  onRefreshHostDevice: () -> Unit = {},
+  onRequestShizukuPermission: () -> Unit = {},
+  onOpenAdvancedDiagnostics: () -> Unit = {},
+  onCopyReport: () -> String = { "" },
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -107,6 +121,9 @@ fun ServerTabContent(
   var selectedMode by remember(server.bindMode) { mutableStateOf(server.bindMode) }
   var selectedIface by remember(server.selectedInterfaceName) {
     mutableStateOf(server.selectedInterfaceName)
+  }
+  var selectedAddresses by remember(server.selectedInterfaceAddresses) {
+    mutableStateOf(server.selectedInterfaceAddresses)
   }
   var customIpText by remember(server.customBindIp) {
     mutableStateOf(server.customBindIp.orEmpty())
@@ -232,6 +249,18 @@ fun ServerTabContent(
               containerColor = MaterialTheme.colorScheme.surfaceVariant,
               contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            val sessionInMemoryOnly =
+              server.sessionPersistenceMode.contains("In-Memory", ignoreCase = true)
+            StatusPill(
+              text = "Sessions: ${server.sessionPersistenceMode}",
+              containerColor =
+                if (sessionInMemoryOnly) MaterialTheme.colorScheme.tertiaryContainer
+                else MaterialTheme.colorScheme.secondaryContainer,
+              contentColor =
+                if (sessionInMemoryOnly) MaterialTheme.colorScheme.onTertiaryContainer
+                else MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.testTag("session_persistence_mode_pill"),
+            )
           }
 
           if (server.notificationPermissionMissing) {
@@ -250,7 +279,7 @@ fun ServerTabContent(
           }
 
           KeyValueRow(
-            "Effective Bind",
+            "Bound Listener(s)",
             if (isRunning && server.boundIp != null) {
               "${server.boundIp}:${server.boundPort ?: server.port} (${server.boundInterface ?: server.boundMode?.name ?: server.bindMode.name})"
             } else {
@@ -270,7 +299,7 @@ fun ServerTabContent(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
               ) {
                 Text(
-                  text = "Active Listeners",
+                  text = "Bound Socket Listeners",
                   style = MaterialTheme.typography.labelSmall,
                   fontWeight = FontWeight.SemiBold,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -285,6 +314,8 @@ fun ServerTabContent(
               }
             }
           }
+
+          ListenerOutcomesCardSection(server.listenerOutcomes)
 
           if (server.restartRequired) {
             Surface(
@@ -370,7 +401,7 @@ fun ServerTabContent(
                 ) {
                   Column(modifier = Modifier.weight(1f)) {
                     Text(
-                      text = "Primary Web Dashboard (${server.boundInterface ?: server.bindMode.name})",
+                      text = "Confirmed Reachable URL (${server.boundInterface ?: server.bindMode.name})",
                       style = MaterialTheme.typography.labelSmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -850,186 +881,31 @@ fun ServerTabContent(
 
     // 3. Port & Bind Interface Configuration Card
     item {
-      Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(16.dp),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(Icons.Filled.Lan, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Text("Bind Interface & Port", style = MaterialTheme.typography.titleMedium)
-          }
-
-          OutlinedTextField(
-            value = portText,
-            onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-            label = { Text("TCP Port (1024 - 65535)") },
-            isError = !portValid,
-            supportingText = {
-              if (!portValid) Text("Enter a valid unprivileged port between 1024 and 65535")
-            },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("server_port_input"),
-          )
-
-          Text(
-            text = "Bind Mode",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-          FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            RestBindMode.entries.forEach { mode ->
-              FilterChip(
-                selected = selectedMode == mode,
-                onClick = { selectedMode = mode },
-                label = { Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                modifier = Modifier.testTag("bind_mode_${mode.name}"),
-              )
-            }
-          }
-
-          if (selectedMode == RestBindMode.CUSTOM_ADDRESS) {
-            OutlinedTextField(
-              value = customIpText,
-              onValueChange = { customIpText = it },
-              label = { Text("Custom Local IPv4 Address") },
-              placeholder = { Text("e.g. 192.168.131.16 or 100.x.y.z") },
-              isError = customIpFormatError != null,
-              supportingText = {
-                if (customIpFormatError != null) {
-                  Text(customIpFormatError)
-                } else {
-                  Text("Bind strictly to a single local IPv4 address (RFC1918 LAN, 127.0.0.1, or Tailscale 100.64.0.0/10).")
-                }
-              },
-              singleLine = true,
-              modifier = Modifier.fillMaxWidth().testTag("custom_bind_ip_input"),
-            )
-          }
-
-          if (server.availableInterfaces.isNotEmpty()) {
-            Text(
-              text = "Detected Interfaces (cellular excluded from Hotspot/Custom bind):",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            server.availableInterfaces.forEach { iface ->
-              val isChosen =
-                selectedMode == RestBindMode.CUSTOM_ADDRESS &&
-                  (trimmedCustomIp == iface.ipv4Address ||
-                    (trimmedCustomIp.isEmpty() && selectedIface == iface.name))
-              Surface(
-                color =
-                  if (isChosen) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                  } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-                  },
-                shape = RoundedCornerShape(8.dp),
-                border =
-                  if (iface.name == server.hotspotInterfaceName) {
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.6f))
-                  } else null,
-                modifier =
-                  Modifier.fillMaxWidth()
-                    .testTag("iface_row_${iface.name}")
-                    .clickable(enabled = iface.isEligible) {
-                      selectedMode = RestBindMode.CUSTOM_ADDRESS
-                      selectedIface = iface.name
-                      customIpText = iface.ipv4Address
-                    },
-              ) {
-                Row(
-                  modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                  horizontalArrangement = Arrangement.SpaceBetween,
-                  verticalAlignment = Alignment.CenterVertically,
-                ) {
-                  Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                      text = "${iface.name} · ${iface.ipv4Address}",
-                      style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                      fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                      text = "${iface.category} · ${iface.note}",
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                  }
-                  StatusPill(
-                    text = if (iface.isEligible) "Eligible" else "Excluded",
-                    containerColor =
-                      if (iface.isEligible) MaterialTheme.colorScheme.secondaryContainer
-                      else MaterialTheme.colorScheme.errorContainer,
-                    contentColor =
-                      if (iface.isEligible) MaterialTheme.colorScheme.onSecondaryContainer
-                      else MaterialTheme.colorScheme.onErrorContainer,
-                  )
-                }
-              }
-            }
-          }
-
-          OutlinedTextField(
-            value = corsOriginsText,
-            onValueChange = { corsOriginsText = it },
-            label = { Text("Allowed External CORS Origins (optional, blank = disabled)") },
-            placeholder = { Text("http://192.168.1.50:3000") },
-            isError = !corsValid,
-            supportingText = {
-              if (!corsValid) {
-                Text("Invalid origin(s): ${parsedCors.rejectedEntries.joinToString(", ")}. Wildcards (*) are rejected.")
-              } else {
-                Text("Leave blank for same-origin only (recommended). Wildcards (*) are never permitted.")
-              }
-            },
-            minLines = 1,
-            maxLines = 3,
-            modifier = Modifier.fillMaxWidth().testTag("cors_origins_input"),
-          )
-
-          OutlinedButton(
-            onClick = {
-              if (portValid && parsedPort != null && corsValid && customIpValid) {
-                val saveCustomIp =
-                  if (selectedMode == RestBindMode.CUSTOM_ADDRESS) {
-                    trimmedCustomIp.takeIf { it.isNotEmpty() }
-                  } else {
-                    server.customBindIp
-                  }
-                onSaveServerConfig(
-                  parsedPort,
-                  selectedMode,
-                  selectedIface,
-                  parsedCors.validOrigins,
-                  saveCustomIp,
-                )
-                Toast.makeText(
-                  context,
-                  if (isRunning) "Saved config (tap Restart above to apply port/bind changes)"
-                  else "Server configuration saved",
-                  Toast.LENGTH_SHORT,
-                ).show()
-              }
-            },
-            enabled = portValid && corsValid && customIpValid,
-            modifier = Modifier.fillMaxWidth().testTag("save_server_config_button"),
-          ) {
-            Text("Save Server Configuration")
-          }
-        }
-      }
+      ServerBindConfigCard(
+        context = context,
+        server = server,
+        isRunning = isRunning,
+        portText = portText,
+        onPortTextChange = { portText = it },
+        portValid = portValid,
+        parsedPort = parsedPort,
+        selectedMode = selectedMode,
+        onSelectedModeChange = { selectedMode = it },
+        selectedIface = selectedIface,
+        onSelectedIfaceChange = { selectedIface = it },
+        selectedAddresses = selectedAddresses,
+        onSelectedAddressesChange = { selectedAddresses = it },
+        customIpText = customIpText,
+        onCustomIpTextChange = { customIpText = it },
+        trimmedCustomIp = trimmedCustomIp,
+        customIpFormatError = customIpFormatError,
+        customIpValid = customIpValid,
+        corsOriginsText = corsOriginsText,
+        onCorsOriginsTextChange = { corsOriginsText = it },
+        parsedCors = parsedCors,
+        corsValid = corsValid,
+        onSaveServerConfig = onSaveServerConfig,
+      )
     }
 
     // 4. Bearer Token Security Card (Keystore AES-256-GCM)
@@ -1251,6 +1127,202 @@ fun ServerTabContent(
                 else if (req.statusCode in 400..499) MaterialTheme.colorScheme.onTertiaryContainer
                 else MaterialTheme.colorScheme.onErrorContainer,
             )
+          }
+        }
+      }
+    }
+
+    // 6. Host Device Card (Battery %, Charging state, Battery temperature)
+    item {
+      val host = state?.hostDevice ?: HostDeviceDiagnostics()
+      Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("host_device_card"),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+              Text("Host Device", style = MaterialTheme.typography.titleMedium)
+            }
+            OutlinedButton(
+              onClick = onRefreshHostDevice,
+              modifier = Modifier.testTag("refresh_host_device_button"),
+            ) {
+              Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(Modifier.width(4.dp))
+              Text("Refresh")
+            }
+          }
+          KeyValueRow("Battery Level", host.batteryPercentLabel, modifier = Modifier.testTag("host_battery_percent_row"))
+          KeyValueRow("Charging State", host.chargingState, modifier = Modifier.testTag("host_charging_state_row"))
+          KeyValueRow("Battery Temperature", host.batteryTemperatureLabel, modifier = Modifier.testTag("host_battery_temp_row"))
+          Text(
+            text = host.telemetryNote,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+    }
+
+    // 7. Shizuku Execution Summary (moved from Home/Settings to Server)
+    if (state != null) {
+      item {
+        val shizukuColors =
+          when (state.shizukuStatus) {
+            ShizukuStatus.AUTHORIZED_CONNECTED ->
+              MaterialTheme.colorScheme.secondaryContainer to
+                MaterialTheme.colorScheme.onSecondaryContainer
+            ShizukuStatus.PERMISSION_REQUIRED,
+            ShizukuStatus.AUTHORIZED_BINDING ->
+              MaterialTheme.colorScheme.tertiaryContainer to
+                MaterialTheme.colorScheme.onTertiaryContainer
+            else ->
+              MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+          }
+        Card(
+          colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+          shape = RoundedCornerShape(16.dp),
+          modifier = Modifier.fillMaxWidth().testTag("server_shizuku_card"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(Icons.Filled.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(stringResource(R.string.section_environment), style = MaterialTheme.typography.titleMedium)
+              }
+              StatusPill(
+                text = state.shizukuStatus.label,
+                containerColor = shizukuColors.first,
+                contentColor = shizukuColors.second,
+                modifier = Modifier.testTag("shizuku_status_badge"),
+              )
+            }
+
+            val diag = state.shizukuDiagnostics
+            KeyValueRow("Execution Mode", "${state.shizukuModeLabel} (v${state.shizukuVersion ?: "-"})")
+            KeyValueRow("UserService State", "${diag.userServiceState.label} · ${diag.executionPath}")
+            KeyValueRow(
+              "UID / Package",
+              "uid=${diag.userServiceUid ?: state.environment.executionUid} · ${state.environment.executionPackage}",
+            )
+            KeyValueRow("Native Pause API", state.pauseInvestigation.preferredMethodLabel)
+
+            if (
+              state.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED ||
+                state.shizukuStatus == ShizukuStatus.STOPPED_OR_UNAVAILABLE ||
+                state.shizukuStatus == ShizukuStatus.NOT_INSTALLED ||
+                state.shizukuStatus == ShizukuStatus.ERROR
+            ) {
+              Button(
+                onClick = onRequestShizukuPermission,
+                modifier = Modifier.fillMaxWidth().testTag("authorize_shizuku_button"),
+              ) {
+                Text(stringResource(R.string.action_authorize_shizuku))
+              }
+            }
+
+            OutlinedButton(
+              onClick = onOpenAdvancedDiagnostics,
+              modifier = Modifier.fillMaxWidth().testTag("open_advanced_diagnostics_button"),
+            ) {
+              Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.width(8.dp))
+              Text("Open Advanced Diagnostics (Scopes A/B/C & Logs)")
+            }
+          }
+        }
+      }
+    }
+
+    // 8. Shared About & Diagnostic Export (moved into Server)
+    item {
+      val about =
+        state?.aboutInfo
+          ?: AppAboutInfoProvider.snapshot(ShizukuStatus.STOPPED_OR_UNAVAILABLE, ShizukuDiagnostics())
+      Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("about_card"),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+            Text(stringResource(R.string.about_section_title), style = MaterialTheme.typography.titleMedium)
+          }
+          KeyValueRow("Application", about.appName)
+          KeyValueRow(
+            "Version",
+            "v${about.versionName} (build ${about.versionCode} · REST ${about.apiVersion})",
+            modifier = Modifier.testTag("about_version_row"),
+          )
+          if (state != null) {
+            KeyValueRow("Device", "${state.environment.manufacturer} ${state.environment.model}")
+            KeyValueRow("One UI / Android", "${state.environment.oneUiVersion} · Android ${about.androidRelease} (SDK ${about.androidSdk})")
+          } else {
+            KeyValueRow("Android", "Android ${about.androidRelease} (SDK ${about.androidSdk})")
+          }
+          KeyValueRow("Shizuku Bridge", "${about.shizukuStatus} · ${about.shizukuVersionNote}")
+          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+          Text(
+            text = "Open-Source Libraries",
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+          )
+          about.openSourceNotices.forEach { notice ->
+            Text(
+              text = "• ${notice.name} (${notice.license}) — ${notice.purpose}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+          OutlinedButton(
+            onClick = {
+              val report = onCopyReport()
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+              cm?.setPrimaryClip(ClipData.newPlainText("Hotspot POC Report", report))
+              Toast.makeText(
+                context,
+                context.getString(R.string.report_copied_toast),
+                Toast.LENGTH_SHORT,
+              ).show()
+            },
+            modifier = Modifier.fillMaxWidth().testTag("settings_copy_report_button"),
+          ) {
+            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Copy Sanitized Diagnostic Report")
           }
         }
       }

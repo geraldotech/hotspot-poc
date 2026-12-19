@@ -18,6 +18,8 @@ interface ISoftApPrivilegedService {
     String invokeNativePauseSharing(String targetMac, boolean pause, String overrideMethodSpecJson);
     String probePerClientNativeLimit(String targetMac, String limitType, long rawValue);
     String probeGlobalHotspotQuota(String action, long rawLimitValue);
+    String probeDomainDnsCapabilities();
+    String setTestNetworkTetheringPreference(boolean preferTestNetworks);
     void registerSoftApObservers();
     void unregisterSoftApObservers();
     void destroy();

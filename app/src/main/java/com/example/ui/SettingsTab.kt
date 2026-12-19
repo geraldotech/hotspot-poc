@@ -3,6 +3,10 @@ package com.example.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -11,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,19 +33,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Router
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,17 +76,21 @@ import com.example.model.ApiInventoryRow
 import com.example.model.CapabilityProbeEntry
 import com.example.model.CapabilityStatus
 import com.example.model.HotspotUiState
+import com.example.model.LimitEnforcementMode
 import com.example.model.ShizukuStatus
 import com.example.model.UserServiceState
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsTabContent(
   state: HotspotUiState,
-  onRequestShizukuPermission: () -> Unit,
+  onRequestShizukuPermission: () -> Unit = {},
   onSaveDefaultSettings: (quotaMb: Long?, timeMinutes: Int?) -> Unit,
   onRestoreOriginalConfig: () -> Unit,
-  onCopyReport: () -> String,
-  onOpenAdvancedDiagnostics: () -> Unit,
+  onCopyReport: () -> String = { "" },
+  onOpenAdvancedDiagnostics: () -> Unit = {},
+  onUpdateLimitEnforcementMode: (LimitEnforcementMode) -> Unit = {},
+  onOpenDnsDomainScreen: () -> Unit = {},
 ) {
   val context = LocalContext.current
   var defaultQuotaText by remember(state.defaultSettings.defaultQuotaMb) {
@@ -91,30 +100,19 @@ fun SettingsTabContent(
     mutableStateOf(state.defaultSettings.defaultTimeMinutes?.toString() ?: "")
   }
 
-  val shizukuColors =
-    when (state.shizukuStatus) {
-      ShizukuStatus.AUTHORIZED_CONNECTED ->
-        MaterialTheme.colorScheme.secondaryContainer to
-          MaterialTheme.colorScheme.onSecondaryContainer
-      ShizukuStatus.PERMISSION_REQUIRED,
-      ShizukuStatus.AUTHORIZED_BINDING ->
-        MaterialTheme.colorScheme.tertiaryContainer to
-          MaterialTheme.colorScheme.onTertiaryContainer
-      else ->
-        MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
-    }
-
   LazyColumn(
     modifier = Modifier.fillMaxSize().testTag("settings_tab_list"),
     contentPadding = PaddingValues(16.dp),
     verticalArrangement = Arrangement.spacedBy(14.dp),
   ) {
-    // 1. Shizuku Execution Summary
+    // 1. DNS & Domain Blocking Configuration Entry Card
     item {
+      val dd = state.dnsDomain
       Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("open_dns_domain_card"),
       ) {
         Column(
           modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -129,53 +127,195 @@ fun SettingsTabContent(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Icon(Icons.Filled.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-              Text(stringResource(R.string.section_environment), style = MaterialTheme.typography.titleMedium)
+              Icon(Icons.Filled.Dns, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+              Text("DNS & Domain Blocking", style = MaterialTheme.typography.titleMedium)
             }
             StatusPill(
-              text = state.shizukuStatus.label,
-              containerColor = shizukuColors.first,
-              contentColor = shizukuColors.second,
-              modifier = Modifier.testTag("shizuku_status_badge"),
+              text = dd.enforcementStatus.state.label,
+              containerColor =
+                if (dd.enforcementStatus.active) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant,
+              contentColor =
+                if (dd.enforcementStatus.active) MaterialTheme.colorScheme.onSecondaryContainer
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.testTag("settings_dns_state_pill"),
             )
           }
-
-          val diag = state.shizukuDiagnostics
-          KeyValueRow("Execution Mode", "${state.shizukuModeLabel} (v${state.shizukuVersion ?: "-"})")
-          KeyValueRow("UserService State", "${diag.userServiceState.label} · ${diag.executionPath}")
+          KeyValueRow("DNS Configured", dd.dnsSettings.displaySummary())
           KeyValueRow(
-            "UID / Package",
-            "uid=${diag.userServiceUid ?: state.environment.executionUid} · ${state.environment.executionPackage}",
+            "Domain Rules",
+            "${dd.rules.count { it.enabled }} active · ${dd.enforcementStatus.effectiveBackendLabel}",
           )
-          KeyValueRow("Native Pause API", state.pauseInvestigation.preferredMethodLabel)
-
-          if (
-            state.shizukuStatus == ShizukuStatus.PERMISSION_REQUIRED ||
-              state.shizukuStatus == ShizukuStatus.STOPPED_OR_UNAVAILABLE ||
-              state.shizukuStatus == ShizukuStatus.NOT_INSTALLED ||
-              state.shizukuStatus == ShizukuStatus.ERROR
+          Text(
+            text = dd.enforcementStatus.summary,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Button(
+            onClick = onOpenDnsDomainScreen,
+            modifier = Modifier.fillMaxWidth().testTag("open_dns_domain_button"),
           ) {
-            Button(
-              onClick = onRequestShizukuPermission,
-              modifier = Modifier.fillMaxWidth().testTag("authorize_shizuku_button"),
-            ) {
-              Text(stringResource(R.string.action_authorize_shizuku))
-            }
-          }
-
-          OutlinedButton(
-            onClick = onOpenAdvancedDiagnostics,
-            modifier = Modifier.fillMaxWidth().testTag("open_advanced_diagnostics_button"),
-          ) {
-            Icon(Icons.Filled.Build, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Open Advanced Diagnostics (Scopes A/B/C & Logs)")
+            Text("Configure DNS & Domain Blocking")
           }
         }
       }
     }
 
-    // 2. Default Policy for New Clients
+    // 1b. Access Schedule Timing & Exact Alarm Precision (Android 14)
+    item {
+      Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("schedule_precision_card"),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(Icons.Filled.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+              Text("Access Schedule Timing", style = MaterialTheme.typography.titleMedium)
+            }
+            StatusPill(
+              text = state.schedulePrecisionMode.wireName,
+              containerColor =
+                if (state.exactAlarmPermissionGranted) MaterialTheme.colorScheme.secondaryContainer
+                else MaterialTheme.colorScheme.tertiaryContainer,
+              contentColor =
+                if (state.exactAlarmPermissionGranted) MaterialTheme.colorScheme.onSecondaryContainer
+                else MaterialTheme.colorScheme.onTertiaryContainer,
+              modifier = Modifier.testTag("schedule_precision_pill"),
+            )
+          }
+          KeyValueRow("Mode", state.schedulePrecisionMode.label)
+          KeyValueRow(
+            "Scheduled Clients",
+            "${state.schedulesByMac.count { it.value.isNotEmpty() }} client(s) · ${state.schedulesByMac.values.sumOf { it.size }} window(s)",
+          )
+          Text(
+            text =
+              if (state.exactAlarmPermissionGranted) {
+                "Exact alarm scheduling is enabled. Boot, time, and timezone changes also run catch-up evaluation."
+              } else {
+                "Exact alarm permission is not granted; schedules fall back to inexact windowing and 2s live polling while the foreground service is active. Samsung battery optimization may also defer idle wakeups."
+              },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !state.exactAlarmPermissionGranted) {
+            OutlinedButton(
+              onClick = {
+                val intent =
+                  Intent(
+                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    Uri.parse("package:${context.packageName}"),
+                  ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                runCatching { context.startActivity(intent) }
+              },
+              modifier = Modifier.fillMaxWidth().testTag("request_exact_alarm_button"),
+            ) {
+              Text("Grant Exact Alarm Permission")
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Limit Enforcement Mode (Auto / Samsung Native / App-Managed)
+    item {
+      val le = state.limitEnforcement
+      Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth().testTag("limit_enforcement_card"),
+      ) {
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(16.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(Icons.Filled.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+              Text("Limit Enforcement Mode", style = MaterialTheme.typography.titleMedium)
+            }
+            StatusPill(
+              text = le.configuredMode.wireName,
+              containerColor = MaterialTheme.colorScheme.primaryContainer,
+              contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.testTag("enforcement_configured_pill"),
+            )
+          }
+
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            LimitEnforcementMode.entries.forEach { mode ->
+              FilterChip(
+                selected = le.configuredMode == mode,
+                onClick = { onUpdateLimitEnforcementMode(mode) },
+                label = { Text(mode.label) },
+                modifier = Modifier.testTag("enforcement_mode_${mode.wireName}"),
+              )
+            }
+          }
+
+          Text(
+            text = le.configuredMode.description,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+
+          KeyValueRow(
+            "Effective Data Limit",
+            le.effectiveDataMode.label,
+            modifier = Modifier.testTag("effective_data_mode_row"),
+          )
+          KeyValueRow(
+            "Effective Time Limit",
+            le.effectiveTimeMode.label,
+            modifier = Modifier.testTag("effective_time_mode_row"),
+          )
+          KeyValueRow(
+            "Native Limit APIs",
+            "Data(callable=${le.nativeDataLimitSupported}, verified=${le.nativeDataLimitVerified}) · Time(callable=${le.nativeTimeLimitSupported}, verified=${le.nativeTimeLimitVerified})",
+          )
+
+          Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+            shape = RoundedCornerShape(8.dp),
+          ) {
+            Text(
+              text = le.modeSelectionReason,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.fillMaxWidth().padding(10.dp).testTag("enforcement_reason_text"),
+            )
+          }
+        }
+      }
+    }
+
+    // 3. Default Policy for New Clients
     item {
       Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -269,69 +409,6 @@ fun SettingsTabContent(
             Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.action_restore_original))
-          }
-        }
-      }
-    }
-
-    // 4. Shared About & Diagnostic Export
-    item {
-      val about = state.aboutInfo
-      Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth().testTag("about_card"),
-      ) {
-        Column(
-          modifier = Modifier.fillMaxWidth().padding(16.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(Icons.Filled.Info, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Text(stringResource(R.string.about_section_title), style = MaterialTheme.typography.titleMedium)
-          }
-          KeyValueRow("Application", about.appName)
-          KeyValueRow(
-            "Version",
-            "v${about.versionName} (build ${about.versionCode} · REST ${about.apiVersion})",
-            modifier = Modifier.testTag("about_version_row"),
-          )
-          KeyValueRow("Device", "${state.environment.manufacturer} ${state.environment.model}")
-          KeyValueRow("One UI / Android", "${state.environment.oneUiVersion} · Android ${about.androidRelease} (SDK ${about.androidSdk})")
-          KeyValueRow("Shizuku Bridge", "${about.shizukuStatus} · ${about.shizukuVersionNote}")
-          HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-          Text(
-            text = "Open-Source Libraries",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-          )
-          about.openSourceNotices.forEach { notice ->
-            Text(
-              text = "• ${notice.name} (${notice.license}) — ${notice.purpose}",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-          OutlinedButton(
-            onClick = {
-              val report = onCopyReport()
-              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-              cm?.setPrimaryClip(ClipData.newPlainText("Hotspot POC Report", report))
-              Toast.makeText(
-                context,
-                context.getString(R.string.report_copied_toast),
-                Toast.LENGTH_SHORT,
-              ).show()
-            },
-            modifier = Modifier.fillMaxWidth().testTag("settings_copy_report_button"),
-          ) {
-            Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Copy Sanitized Diagnostic Report")
           }
         }
       }

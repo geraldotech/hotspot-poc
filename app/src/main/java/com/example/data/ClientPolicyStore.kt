@@ -8,8 +8,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.ClientPolicyMode
 import com.example.model.ClientPolicyRecord
+import com.example.model.PauseReason
 import com.example.model.SharingAuthState
+import com.example.model.resolveEffectiveAccessDecision
 import kotlinx.coroutines.flow.first
+import org.json.JSONArray
 import org.json.JSONObject
 
 private val Context.clientPolicyDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -17,8 +20,8 @@ private val Context.clientPolicyDataStore: DataStore<Preferences> by preferences
 )
 
 /**
- * Durable DataStore persistence for per-client hotspot sharing authorization, policy limits,
- * additive credits, counter-reset-safe monotonic byte usage, expiration state, and `policyVersion`.
+ * Durable DataStore persistence for per-client hotspot sharing authorization, independent pause
+ * reasons, policy limits, additive credits, discontinuity-safe byte tracking, and `policyVersion`.
  */
 class ClientPolicyStore(private val context: Context) {
 
@@ -35,7 +38,7 @@ class ClientPolicyStore(private val context: Context) {
 
   suspend fun upsertPolicy(record: ClientPolicyRecord) {
     val norm = record.mac.trim().lowercase()
-    val cleanRecord = record.copy(mac = norm)
+    val cleanRecord = syncDerivedFlags(record.copy(mac = norm))
     context.clientPolicyDataStore.edit { prefs ->
       val current = parsePoliciesJson(prefs[keyPoliciesJson] ?: "{}").toMutableMap()
       current[norm] = cleanRecord
@@ -46,7 +49,10 @@ class ClientPolicyStore(private val context: Context) {
   suspend fun savePolicies(policies: Map<String, ClientPolicyRecord>) {
     context.clientPolicyDataStore.edit { prefs ->
       val normalized =
-        policies.entries.associate { (k, v) -> k.trim().lowercase() to v.copy(mac = k.trim().lowercase()) }
+        policies.entries.associate { (k, v) ->
+          val norm = k.trim().lowercase()
+          norm to syncDerivedFlags(v.copy(mac = norm))
+        }
       prefs[keyPoliciesJson] = serializePoliciesJson(normalized)
     }
   }
@@ -67,93 +73,200 @@ class ClientPolicyStore(private val context: Context) {
   }
 
   companion object {
+    internal fun syncDerivedFlags(
+      record: ClientPolicyRecord,
+      preferredReason: String? = null,
+      respectEmptyPauseReasons: Boolean = false,
+    ): ClientPolicyRecord {
+      val reasons = if (respectEmptyPauseReasons) record.pauseReasons else record.effectivePauseReasons
+      val decision = resolveEffectiveAccessDecision(record, explicitPauseReasons = reasons)
+      val quotaExhausted = PauseReason.DATA_QUOTA_EXHAUSTED in reasons
+      val timeExpired = PauseReason.TIME_LIMIT_EXPIRED in reasons
+      val isExpired = quotaExhausted || timeExpired
+      val expiredReasonText =
+        when {
+          quotaExhausted && timeExpired -> {
+            val usedMb = (record.trackedUsageBytes ?: 0L) / (1024L * 1024L)
+            "Data quota exhausted (${usedMb} MB / ${record.dataQuotaMb} MB) & Time limit expired"
+          }
+          timeExpired -> "Time credit expired"
+          quotaExhausted -> {
+            val usedMb = (record.trackedUsageBytes ?: 0L) / (1024L * 1024L)
+            "Data quota exhausted (${usedMb} MB / ${record.dataQuotaMb} MB)"
+          }
+          else -> null
+        }
+      val desiredReason =
+        preferredReason
+          ?: when (decision.primaryReason) {
+            PauseReason.MANUAL_PAUSE ->
+              if (record.desiredReason.contains("manual", ignoreCase = true) ||
+                record.desiredReason.contains("rest_pause", ignoreCase = true)
+              ) {
+                record.desiredReason
+              } else {
+                "manual_pause"
+              }
+            PauseReason.ADMIN_HOLD -> "admin_hold"
+            PauseReason.SCHEDULE -> "schedule_pause"
+            PauseReason.DATA_QUOTA_EXHAUSTED -> "quota_exhausted"
+            PauseReason.TIME_LIMIT_EXPIRED -> "time_expired"
+            null ->
+              if (record.desiredReason in setOf("manual_pause", "rest_pause", "schedule_pause", "quota_exhausted", "time_expired", "admin_hold", "expired")) {
+                "active"
+              } else {
+                record.desiredReason
+              }
+          }
+      val policyMode =
+        when {
+          decision.isPaused -> ClientPolicyMode.PAUSED
+          record.policyQuotaMb != null || record.policyTimeMinutes != null ||
+            record.bonusCreditMb > 0L || record.bonusCreditMinutes > 0 -> ClientPolicyMode.ALLOW
+          record.policyMode == ClientPolicyMode.DEFAULT -> ClientPolicyMode.DEFAULT
+          else -> ClientPolicyMode.ALLOW
+        }
+      return record.copy(
+        pauseReasons = reasons,
+        desiredSharing = decision.desiredSharing,
+        policyMode = policyMode,
+        isExpired = isExpired,
+        expiredReason = expiredReasonText,
+        desiredReason = desiredReason,
+        offlineResumePending = if (decision.isPaused) false else record.offlineResumePending,
+        activeScheduleIds = if (PauseReason.SCHEDULE in reasons) record.activeScheduleIds else emptyList(),
+      )
+    }
+
     /**
-     * Monotonic per-client raw counter observer. Handles counter resets (disconnect/reconnect/restart)
-     * without double counting or losing pre-reset consumption. Never accepts hotspot-wide totals.
+     * Discontinuity-safe per-client raw counter observer.
+     * - First observation anchors `quotaStartBytes = observedRawBytes` (0 cycle usage).
+     * - Counter-source shifts or ambiguous drops (without `confirmedReset = true`) re-baseline
+     *   `lastRawCounterBytes` and transfer completed monotonic delta cleanly via `quotaStartBytes`
+     *   without fabricating `0..observedRawBytes` usage.
+     * - Confirmed resets (genuine hotspot restart epoch) preserve prior segment and start new segment at `0L`.
+     * - Never accepts hotspot-wide totals.
      */
     fun recordRawBytesObservation(
       record: ClientPolicyRecord,
       observedRawBytes: Long?,
       nowMs: Long = System.currentTimeMillis(),
+      counterSource: String? = null,
+      confirmedReset: Boolean = false,
     ): ClientPolicyRecord {
       if (observedRawBytes == null || observedRawBytes < 0L) return record
+      val cleanSource = counterSource?.trim()?.takeIf { it.isNotEmpty() && !it.equals("Unavailable", ignoreCase = true) }
       val prevRaw = record.lastRawCounterBytes
+      val sourceChanged =
+        cleanSource != null && record.lastCounterSource != null && cleanSource != record.lastCounterSource
+
       return when {
         record.quotaStartBytes == null && prevRaw == null ->
           record.copy(
             quotaStartBytes = observedRawBytes,
             lastRawCounterBytes = observedRawBytes,
             lastKnownTotalBytes = observedRawBytes,
+            lastCounterSource = cleanSource ?: record.lastCounterSource,
             updatedAtMs = if (record.updatedAtMs == 0L) nowMs else record.updatedAtMs,
           )
+        sourceChanged -> {
+          val baseline = record.quotaStartBytes ?: 0L
+          val completedSegment = ((prevRaw ?: baseline) - baseline).coerceAtLeast(0L)
+          record.copy(
+            accumulatedBytesBeforeReset = record.accumulatedBytesBeforeReset + completedSegment,
+            quotaStartBytes = observedRawBytes,
+            lastRawCounterBytes = observedRawBytes,
+            lastKnownTotalBytes = observedRawBytes,
+            lastCounterSource = cleanSource,
+            discontinuityCount = record.discontinuityCount + 1,
+          )
+        }
         prevRaw != null && observedRawBytes < prevRaw -> {
           val baseline = record.quotaStartBytes ?: 0L
           val completedSegment = (prevRaw - baseline).coerceAtLeast(0L)
-          record.copy(
-            accumulatedBytesBeforeReset = record.accumulatedBytesBeforeReset + completedSegment,
-            quotaStartBytes = 0L,
-            lastRawCounterBytes = observedRawBytes,
-            lastKnownTotalBytes = observedRawBytes,
-            counterResetCount = record.counterResetCount + 1,
-          )
+          if (confirmedReset) {
+            record.copy(
+              accumulatedBytesBeforeReset = record.accumulatedBytesBeforeReset + completedSegment,
+              quotaStartBytes = 0L,
+              lastRawCounterBytes = observedRawBytes,
+              lastKnownTotalBytes = observedRawBytes,
+              lastCounterSource = cleanSource ?: record.lastCounterSource,
+              counterResetCount = record.counterResetCount + 1,
+            )
+          } else {
+            // Ambiguous drop without confirmed reset: preserve accumulated segment before drop,
+            // re-baseline at observedRawBytes so we add 0 fabricated bytes across the discontinuity.
+            record.copy(
+              accumulatedBytesBeforeReset = record.accumulatedBytesBeforeReset + completedSegment,
+              quotaStartBytes = observedRawBytes,
+              lastRawCounterBytes = observedRawBytes,
+              lastKnownTotalBytes = observedRawBytes,
+              lastCounterSource = cleanSource ?: record.lastCounterSource,
+              discontinuityCount = record.discontinuityCount + 1,
+            )
+          }
         }
         else ->
           record.copy(
             lastRawCounterBytes = observedRawBytes,
             lastKnownTotalBytes = observedRawBytes,
+            lastCounterSource = cleanSource ?: record.lastCounterSource,
           )
       }
     }
 
+    /**
+     * Unified policy evaluation: updates `DATA_QUOTA_EXHAUSTED` and `TIME_LIMIT_EXPIRED`
+     * independently while ALWAYS preserving `MANUAL_PAUSE` and `ADMIN_HOLD`.
+     */
     fun evaluateExpiration(
       record: ClientPolicyRecord,
       nowMs: Long = System.currentTimeMillis(),
+      bumpVersionOnChange: Boolean = true,
     ): ClientPolicyRecord {
-      if (record.isExpired) {
-        return if (record.desiredSharing != SharingAuthState.PAUSED || record.policyMode != ClientPolicyMode.PAUSED) {
-          record.copy(
-            desiredSharing = SharingAuthState.PAUSED,
-            policyMode = ClientPolicyMode.PAUSED,
-            desiredReason = record.expiredReason ?: "expired",
-          )
-        } else {
-          record
-        }
-      }
+      val currentReasons = record.effectivePauseReasons.toMutableSet()
+      val hadQuotaExhausted = PauseReason.DATA_QUOTA_EXHAUSTED in currentReasons
+      val hadTimeExpired = PauseReason.TIME_LIMIT_EXPIRED in currentReasons
 
-      val timeExpired = record.expiresAtMs != null && nowMs >= record.expiresAtMs
+      val timeCapActive = record.timeLimitMinutes != null && record.expiresAtMs != null
+      val isTimeExpiredNow = timeCapActive && nowMs >= record.expiresAtMs!!
       val quotaBytes = record.quotaBytes
       val usedBytes = record.trackedUsageBytes
-      val quotaExpired = quotaBytes != null && usedBytes != null && usedBytes >= quotaBytes
+      val isQuotaExhaustedNow = quotaBytes != null && usedBytes != null && usedBytes >= quotaBytes
 
-      return when {
-        timeExpired ->
-          record.copy(
-            isExpired = true,
-            desiredSharing = SharingAuthState.PAUSED,
-            policyMode = ClientPolicyMode.PAUSED,
-            policyVersion = record.policyVersion + 1L,
-            expiredReason = "Time credit expired",
-            desiredReason = "time_expired",
-            updatedAtMs = nowMs,
-          )
-        quotaExpired -> {
-          val reason =
-            "Data quota exhausted (${usedBytes / (1024L * 1024L)} MB / ${record.dataQuotaMb} MB)"
-          record.copy(
-            isExpired = true,
-            desiredSharing = SharingAuthState.PAUSED,
-            policyMode = ClientPolicyMode.PAUSED,
-            policyVersion = record.policyVersion + 1L,
-            expiredReason = reason,
-            desiredReason = "quota_exhausted",
-            updatedAtMs = nowMs,
-          )
-        }
-        else -> record
+      if (isTimeExpiredNow) {
+        currentReasons.add(PauseReason.TIME_LIMIT_EXPIRED)
+      } else {
+        currentReasons.remove(PauseReason.TIME_LIMIT_EXPIRED)
       }
+
+      if (isQuotaExhaustedNow) {
+        currentReasons.add(PauseReason.DATA_QUOTA_EXHAUSTED)
+      } else {
+        currentReasons.remove(PauseReason.DATA_QUOTA_EXHAUSTED)
+      }
+
+      val newlyExhausted =
+        (!hadQuotaExhausted && isQuotaExhaustedNow) || (!hadTimeExpired && isTimeExpiredNow)
+      val reasonsChanged = currentReasons != record.effectivePauseReasons
+
+      val updated =
+        record.copy(
+          pauseReasons = currentReasons,
+          policyVersion =
+            if (bumpVersionOnChange && (newlyExhausted || reasonsChanged)) record.policyVersion.coerceAtLeast(0L) + 1L
+            else record.policyVersion,
+          updatedAtMs = if (newlyExhausted || reasonsChanged) nowMs else record.updatedAtMs,
+        )
+      return syncDerivedFlags(updated, respectEmptyPauseReasons = true)
     }
 
+    /**
+     * Manual Pause / Resume intent:
+     * - `pause = true` adds `MANUAL_PAUSE` while preserving any active quota/time reasons.
+     * - `pause = false` clears ONLY `MANUAL_PAUSE` (and `ADMIN_HOLD` if cleared by admin);
+     *   active `DATA_QUOTA_EXHAUSTED` / `TIME_LIMIT_EXPIRED` CANNOT be bypassed by Resume.
+     */
     fun applyManualSharingIntent(
       existing: ClientPolicyRecord?,
       mac: String,
@@ -161,27 +274,115 @@ class ClientPolicyStore(private val context: Context) {
       pause: Boolean,
       reason: String = if (pause) "manual_pause" else "manual_resume",
       nowMs: Long = System.currentTimeMillis(),
+      pendingOfflineVerification: Boolean = !pause,
     ): ClientPolicyRecord {
       val base = existing ?: ClientPolicyRecord(mac = mac.lowercase(), label = label, policyVersion = 0L)
       val nextVersion = base.policyVersion.coerceAtLeast(0L) + 1L
-      return base.copy(
-        label = label.ifBlank { base.label },
-        desiredSharing = if (pause) SharingAuthState.PAUSED else SharingAuthState.ACTIVE,
-        policyMode = if (pause) ClientPolicyMode.PAUSED else ClientPolicyMode.ALLOW,
-        policyVersion = nextVersion,
-        desiredReason = reason,
-        isExpired = if (pause) base.isExpired else false,
-        expiredReason = if (pause) base.expiredReason else null,
-        updatedAtMs = nowMs,
+      val reasons = base.effectivePauseReasons.toMutableSet()
+      if (pause) {
+        reasons.add(PauseReason.MANUAL_PAUSE)
+      } else {
+        reasons.remove(PauseReason.MANUAL_PAUSE)
+      }
+      val allowRemaining = reasons.isEmpty()
+      val tentative =
+        base.copy(
+          label = label.ifBlank { base.label },
+          pauseReasons = reasons,
+          policyVersion = nextVersion,
+          updatedAtMs = nowMs,
+          offlineResumePending = !pause && allowRemaining && pendingOfflineVerification,
+          lastResumeAttemptMs = if (!pause && allowRemaining) nowMs else base.lastResumeAttemptMs,
+        )
+      return syncDerivedFlags(
+        tentative,
+        preferredReason =
+          if (pause) reason
+          else if (allowRemaining) reason
+          else null,
+        respectEmptyPauseReasons = true,
       )
     }
 
     /**
-     * Applies absolute policy limits (`PUT /api/v1/clients/{mac}/policy` or Policy Dialog).
-     * - `quotaMb = 0` or `null` clears data quota (unlimited). `timeMinutes = 0` or `null` clears time limit.
+     * Applies Access Schedule evaluation atomically without disturbing MANUAL_PAUSE,
+     * DATA_QUOTA_EXHAUSTED, TIME_LIMIT_EXPIRED, ADMIN_HOLD, quota counters, or credits.
+     */
+    fun applyScheduleEvaluation(
+      existing: ClientPolicyRecord?,
+      mac: String,
+      label: String,
+      scheduleActive: Boolean,
+      activeScheduleIds: List<String>,
+      isCurrentlyAssociated: Boolean = true,
+      nowMs: Long = System.currentTimeMillis(),
+    ): ClientPolicyRecord {
+      val base = existing ?: ClientPolicyRecord(mac = mac.lowercase(), label = label, policyVersion = 0L)
+      val currentReasons = base.effectivePauseReasons.toMutableSet()
+      val wasSchedulePaused = PauseReason.SCHEDULE in currentReasons
+      val cleanIds = if (scheduleActive) activeScheduleIds.distinct() else emptyList()
+
+      if (scheduleActive) {
+        currentReasons.add(PauseReason.SCHEDULE)
+      } else {
+        currentReasons.remove(PauseReason.SCHEDULE)
+      }
+
+      val transitionChanged =
+        (wasSchedulePaused != scheduleActive) ||
+          (scheduleActive && base.activeScheduleIds != cleanIds)
+      val allowNow = currentReasons.isEmpty()
+      val scheduleEndedToAllowOffline = wasSchedulePaused && !scheduleActive && allowNow && !isCurrentlyAssociated
+
+      val tentative =
+        base.copy(
+          label = label.ifBlank { base.label },
+          pauseReasons = currentReasons,
+          activeScheduleIds = cleanIds,
+          policyVersion =
+            if (transitionChanged) base.policyVersion.coerceAtLeast(0L) + 1L
+            else base.policyVersion,
+          updatedAtMs = if (transitionChanged) nowMs else base.updatedAtMs,
+          offlineResumePending =
+            when {
+              !allowNow -> false
+              scheduleEndedToAllowOffline -> true
+              else -> base.offlineResumePending
+            },
+          lastResumeAttemptMs = if (wasSchedulePaused && !scheduleActive && allowNow) nowMs else base.lastResumeAttemptMs,
+        )
+      return syncDerivedFlags(
+        tentative,
+        preferredReason =
+          when {
+            wasSchedulePaused && !scheduleActive && allowNow -> "schedule_ended"
+            !wasSchedulePaused && scheduleActive -> "schedule_pause"
+            else -> null
+          },
+        respectEmptyPauseReasons = true,
+      )
+    }
+
+    fun markOfflineResumeOutcome(
+      record: ClientPolicyRecord,
+      confirmedActive: Boolean,
+      attemptMs: Long = System.currentTimeMillis(),
+    ): ClientPolicyRecord =
+      syncDerivedFlags(
+        record.copy(
+          offlineResumePending = !confirmedActive && record.effectivePauseReasons.isEmpty(),
+          lastResumeAttemptMs = attemptMs,
+        ),
+        respectEmptyPauseReasons = true,
+      )
+
+    /**
+     * Applies absolute base policy limits (`PUT /api/v1/clients/{mac}/policy` or Policy Dialog).
+     * - `quotaMb = 0` or `null` sets base quota to UNLIMITED. `timeMinutes = 0` or `null` sets base time to UNLIMITED.
      * - Preserves `quotaStartBytes` and `accumulatedBytesBeforeReset` so changing limits never wipes consumed usage.
-     * - Preserves `bonusCreditMb` / `bonusCreditMinutes` so credits and base policies never overwrite each other.
-     * - Immediately evaluates expiration when reducing a quota below already-consumed usage.
+     * - Preserves `bonusCreditMb` / `bonusCreditMinutes`.
+     * - Preserves `MANUAL_PAUSE` unless `enabledExplicitlySet == true` explicitly toggles manual hold.
+     * - Immediately evaluates exhaustion if reducing a quota below already-consumed usage.
      */
     fun applyPutPolicy(
       existing: ClientPolicyRecord?,
@@ -200,69 +401,45 @@ class ClientPolicyStore(private val context: Context) {
       val base = existing ?: ClientPolicyRecord(mac = mac.lowercase(), label = label, policyVersion = 0L)
       val timeChanged = cleanMinutes != base.policyTimeMinutes
 
+      // Unlimited base time (cleanMinutes == null) stays unlimited -> expiresAtMs = null.
       val nextExpiresAt =
         when {
-          !timeChanged && base.expiresAtMs != null -> base.expiresAtMs
-          cleanMinutes != null -> nowMs + (cleanMinutes + base.bonusCreditMinutes.coerceAtLeast(0)) * 60_000L
-          base.bonusCreditMinutes > 0 ->
-            if (!base.isExpired && base.expiresAtMs != null && base.expiresAtMs > nowMs) base.expiresAtMs
-            else nowMs + base.bonusCreditMinutes * 60_000L
-          else -> null
+          cleanMinutes == null -> null
+          !timeChanged && base.expiresAtMs != null && base.expiresAtMs > nowMs -> base.expiresAtMs
+          else -> nowMs + (cleanMinutes + base.bonusCreditMinutes.coerceAtLeast(0)) * 60_000L
         }
 
       val anchorBytes = currentTotalBytes ?: base.lastRawCounterBytes ?: base.lastKnownTotalBytes
       val nextStartBytes = base.quotaStartBytes ?: anchorBytes ?: 0L
-      val nextAccumulated = base.accumulatedBytesBeforeReset
 
-      val isUnrelatedManualPause =
-        !enabledExplicitlySet &&
-          base.desiredSharing == SharingAuthState.PAUSED &&
-          !base.isExpired &&
-          (base.desiredReason == "manual_pause" || base.desiredReason == "rest_pause")
-
-      val targetPaused = !enabled || isUnrelatedManualPause
-      val nextSharing = if (targetPaused) SharingAuthState.PAUSED else SharingAuthState.ACTIVE
-      val nextMode = if (targetPaused) ClientPolicyMode.PAUSED else ClientPolicyMode.ALLOW
-      val nextReason =
-        when {
-          !enabled -> reason
-          isUnrelatedManualPause -> base.desiredReason
-          else -> reason
-        }
+      val reasons = base.effectivePauseReasons.toMutableSet()
+      if (!enabled) {
+        reasons.add(PauseReason.MANUAL_PAUSE)
+      } else if (enabledExplicitlySet) {
+        reasons.remove(PauseReason.MANUAL_PAUSE)
+        reasons.remove(PauseReason.ADMIN_HOLD)
+      }
 
       val tentative =
         base.copy(
           label = label.ifBlank { base.label },
-          desiredSharing = nextSharing,
-          policyMode = nextMode,
+          pauseReasons = reasons,
           policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
-          desiredReason = nextReason,
           policyTimeMinutes = cleanMinutes,
           policyQuotaMb = cleanQuota,
           expiresAtMs = nextExpiresAt,
           quotaStartBytes = nextStartBytes,
           lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes,
           lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes,
-          accumulatedBytesBeforeReset = nextAccumulated,
-          isExpired = if (enabled) false else base.isExpired,
-          expiredReason = if (enabled) null else base.expiredReason,
           updatedAtMs = nowMs,
         )
 
-      return if (enabled) {
-        evaluateExpiration(tentative, nowMs).let { evaluated ->
-          if (isUnrelatedManualPause && !evaluated.isExpired) {
-            evaluated.copy(
-              desiredSharing = SharingAuthState.PAUSED,
-              policyMode = ClientPolicyMode.PAUSED,
-              desiredReason = base.desiredReason,
-            )
-          } else {
-            evaluated
-          }
+      return evaluateExpiration(tentative, nowMs, bumpVersionOnChange = false).let { evaluated ->
+        if (evaluated.pauseReasons.isEmpty()) {
+          syncDerivedFlags(evaluated, preferredReason = reason, respectEmptyPauseReasons = true)
+        } else {
+          evaluated
         }
-      } else {
-        tentative
       }
     }
 
@@ -275,24 +452,28 @@ class ClientPolicyStore(private val context: Context) {
     ): ClientPolicyRecord {
       val base = existing ?: ClientPolicyRecord(mac = mac.lowercase(), label = label, policyVersion = 0L)
       val anchorBytes = currentTotalBytes ?: base.lastRawCounterBytes ?: base.lastKnownTotalBytes ?: 0L
-      val wasQuotaExpired = base.isExpired && base.desiredReason == "quota_exhausted"
+      val reasons = base.effectivePauseReasons.toMutableSet()
+      reasons.remove(PauseReason.DATA_QUOTA_EXHAUSTED)
+
       val clearedTentative =
         base.copy(
           label = label.ifBlank { base.label },
+          pauseReasons = reasons,
           policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
           quotaStartBytes = anchorBytes,
           lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes ?: anchorBytes,
           lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes ?: anchorBytes,
           accumulatedBytesBeforeReset = 0L,
           counterResetCount = 0,
-          isExpired = if (wasQuotaExpired) false else base.isExpired,
-          expiredReason = if (wasQuotaExpired) null else base.expiredReason,
-          desiredSharing = if (wasQuotaExpired) SharingAuthState.ACTIVE else base.desiredSharing,
-          policyMode = if (wasQuotaExpired) ClientPolicyMode.ALLOW else base.policyMode,
-          desiredReason = if (wasQuotaExpired) "baseline_reset" else base.desiredReason,
           updatedAtMs = nowMs,
         )
-      return evaluateExpiration(clearedTentative, nowMs)
+      return evaluateExpiration(clearedTentative, nowMs, bumpVersionOnChange = false).let { evaluated ->
+        if (evaluated.pauseReasons.isEmpty()) {
+          syncDerivedFlags(evaluated, preferredReason = "baseline_reset", respectEmptyPauseReasons = true)
+        } else {
+          evaluated
+        }
+      }
     }
 
     fun applyResetPolicy(
@@ -303,28 +484,31 @@ class ClientPolicyStore(private val context: Context) {
       nowMs: Long = System.currentTimeMillis(),
     ): ClientPolicyRecord {
       val base = existing ?: ClientPolicyRecord(mac = mac.lowercase(), label = label, policyVersion = 0L)
-      val keepManualPause =
-        base.desiredSharing == SharingAuthState.PAUSED &&
-          !base.isExpired &&
-          (base.desiredReason == "manual_pause" || base.desiredReason == "rest_pause")
+      val reasons = base.effectivePauseReasons.toMutableSet()
+      reasons.remove(PauseReason.DATA_QUOTA_EXHAUSTED)
+      reasons.remove(PauseReason.TIME_LIMIT_EXPIRED)
       val anchorBytes = currentTotalBytes ?: base.lastRawCounterBytes ?: base.lastKnownTotalBytes
-      return base.copy(
-        label = label.ifBlank { base.label },
-        desiredSharing = if (keepManualPause) SharingAuthState.PAUSED else SharingAuthState.ACTIVE,
-        policyMode = if (keepManualPause) ClientPolicyMode.PAUSED else ClientPolicyMode.DEFAULT,
-        policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
-        desiredReason = if (keepManualPause) base.desiredReason else "policy_reset",
-        policyTimeMinutes = null,
-        policyQuotaMb = null,
-        bonusCreditMinutes = 0,
-        bonusCreditMb = 0L,
-        expiresAtMs = null,
-        quotaStartBytes = base.quotaStartBytes ?: anchorBytes,
-        lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes,
-        lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes,
-        isExpired = false,
-        expiredReason = null,
-        updatedAtMs = nowMs,
+      val reset =
+        base.copy(
+          label = label.ifBlank { base.label },
+          pauseReasons = reasons,
+          policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
+          policyTimeMinutes = null,
+          policyQuotaMb = null,
+          bonusCreditMinutes = 0,
+          bonusCreditMb = 0L,
+          expiresAtMs = null,
+          quotaStartBytes = base.quotaStartBytes ?: anchorBytes,
+          lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes,
+          lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes,
+          isExpired = false,
+          expiredReason = null,
+          updatedAtMs = nowMs,
+        )
+      return syncDerivedFlags(
+        reset,
+        preferredReason = if (reasons.isEmpty()) "policy_reset" else null,
+        respectEmptyPauseReasons = true,
       )
     }
 
@@ -351,7 +535,11 @@ class ClientPolicyStore(private val context: Context) {
 
     /**
      * Grants additive data/time credits (`POST /api/v1/clients/{mac}/credits` or `+ Credits`).
-     * Never overwrites `policyQuotaMb` or `policyTimeMinutes`.
+     * - Never overwrites `policyQuotaMb` or `policyTimeMinutes`.
+     * - Preserves `MANUAL_PAUSE` and `ADMIN_HOLD`! Only clears `DATA_QUOTA_EXHAUSTED` /
+     *   `TIME_LIMIT_EXPIRED` if the updated allowance actually covers current usage / expiration.
+     * - When base quota or base time is unlimited (`null`), keeps `bonusCredit*` recorded without
+     *   imposing a finite limit on an unlimited base policy.
      */
     fun grantCredits(
       existing: ClientPolicyRecord?,
@@ -370,39 +558,49 @@ class ClientPolicyStore(private val context: Context) {
       val nextBonusMin = base.bonusCreditMinutes.coerceAtLeast(0) + cleanAddMin
       val nextBonusMb = base.bonusCreditMb.coerceAtLeast(0L) + cleanAddMb
 
+      val hasFiniteBaseTime = base.policyTimeMinutes != null && base.policyTimeMinutes > 0
       val nextExpiresAt =
-        if (cleanAddMin > 0) {
-          val anchor =
-            if (!base.isExpired && base.expiresAtMs != null && base.expiresAtMs > nowMs) {
-              base.expiresAtMs
-            } else {
-              nowMs
-            }
-          anchor + cleanAddMin * 60_000L
-        } else {
-          if (base.isExpired) null else base.expiresAtMs
+        when {
+          !hasFiniteBaseTime -> null // Keep unlimited base time unlimited
+          cleanAddMin > 0 -> {
+            val anchor =
+              if (PauseReason.TIME_LIMIT_EXPIRED !in base.effectivePauseReasons &&
+                base.expiresAtMs != null &&
+                base.expiresAtMs > nowMs
+              ) {
+                base.expiresAtMs
+              } else {
+                nowMs
+              }
+            anchor + cleanAddMin * 60_000L
+          }
+          else -> base.expiresAtMs
         }
 
       val anchorBytes = currentTotalBytes ?: base.lastRawCounterBytes ?: base.lastKnownTotalBytes
       val nextStartBytes = base.quotaStartBytes ?: anchorBytes ?: 0L
 
-      return base.copy(
-        label = label.ifBlank { base.label },
-        desiredSharing = SharingAuthState.ACTIVE,
-        policyMode = ClientPolicyMode.ALLOW,
-        policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
-        desiredReason = reason,
-        bonusCreditMinutes = nextBonusMin,
-        bonusCreditMb = nextBonusMb,
-        expiresAtMs = nextExpiresAt,
-        quotaStartBytes = nextStartBytes,
-        lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes,
-        lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes,
-        isExpired = false,
-        expiredReason = null,
-        creditRenewalCount = base.creditRenewalCount + 1,
-        updatedAtMs = nowMs,
-      )
+      val tentative =
+        base.copy(
+          label = label.ifBlank { base.label },
+          policyVersion = base.policyVersion.coerceAtLeast(0L) + 1L,
+          bonusCreditMinutes = nextBonusMin,
+          bonusCreditMb = nextBonusMb,
+          expiresAtMs = nextExpiresAt,
+          quotaStartBytes = nextStartBytes,
+          lastRawCounterBytes = currentTotalBytes ?: base.lastRawCounterBytes,
+          lastKnownTotalBytes = currentTotalBytes ?: base.lastKnownTotalBytes,
+          creditRenewalCount = base.creditRenewalCount + 1,
+          updatedAtMs = nowMs,
+        )
+
+      return evaluateExpiration(tentative, nowMs, bumpVersionOnChange = false).let { evaluated ->
+        if (evaluated.pauseReasons.isEmpty()) {
+          syncDerivedFlags(evaluated, preferredReason = reason, respectEmptyPauseReasons = true)
+        } else {
+          evaluated
+        }
+      }
     }
 
     fun renewCredits(
@@ -444,18 +642,39 @@ class ClientPolicyStore(private val context: Context) {
         // Support migrating legacy `timeLimitMinutes` / `dataQuotaMb` keys
         val pTime =
           when {
-            !item.isNull("policyTimeMinutes") -> item.optInt("policyTimeMinutes")
-            !item.isNull("timeLimitMinutes") -> item.optInt("timeLimitMinutes")
+            !item.isNull("policyTimeMinutes") -> item.optInt("policyTimeMinutes").takeIf { it > 0 }
+            !item.isNull("timeLimitMinutes") -> item.optInt("timeLimitMinutes").takeIf { it > 0 }
             else -> null
           }
         val pQuota =
           when {
-            !item.isNull("policyQuotaMb") -> item.optLong("policyQuotaMb")
-            !item.isNull("dataQuotaMb") -> item.optLong("dataQuotaMb")
+            !item.isNull("policyQuotaMb") -> item.optLong("policyQuotaMb").takeIf { it > 0L }
+            !item.isNull("dataQuotaMb") -> item.optLong("dataQuotaMb").takeIf { it > 0L }
             else -> null
           }
 
-        map[norm] =
+        val parsedPauseReasons = linkedSetOf<PauseReason>()
+        val reasonsArr = item.optJSONArray("pauseReasons")
+        if (reasonsArr != null) {
+          for (i in 0 until reasonsArr.length()) {
+            val rName = reasonsArr.optString(i)
+            PauseReason.entries.firstOrNull { it.name == rName || it.wireName == rName }?.let {
+              parsedPauseReasons.add(it)
+            }
+          }
+        }
+
+        val activeScheduleIds = buildList {
+          val schedArr = item.optJSONArray("activeScheduleIds")
+          if (schedArr != null) {
+            for (i in 0 until schedArr.length()) {
+              val id = schedArr.optString(i).trim()
+              if (id.isNotEmpty()) add(id)
+            }
+          }
+        }
+
+        val rawRecord =
           ClientPolicyRecord(
             mac = norm,
             label = item.optString("label", ""),
@@ -478,14 +697,22 @@ class ClientPolicyStore(private val context: Context) {
             expiredReason = item.optString("expiredReason", "").takeIf { it.isNotBlank() && it != "null" },
             creditRenewalCount = item.optInt("creditRenewalCount", 0),
             updatedAtMs = item.optLong("updatedAtMs", 0L),
+            pauseReasons = parsedPauseReasons,
+            lastCounterSource = item.optString("lastCounterSource", "").takeIf { it.isNotBlank() && it != "null" },
+            discontinuityCount = item.optInt("discontinuityCount", 0).coerceAtLeast(0),
+            offlineResumePending = item.optBoolean("offlineResumePending", false),
+            lastResumeAttemptMs = if (item.isNull("lastResumeAttemptMs")) null else item.optLong("lastResumeAttemptMs"),
+            activeScheduleIds = activeScheduleIds,
           )
+        map[norm] = syncDerivedFlags(rawRecord, respectEmptyPauseReasons = reasonsArr != null)
       }
       return map
     }
 
     internal fun serializePoliciesJson(map: Map<String, ClientPolicyRecord>): String {
       val root = JSONObject()
-      map.forEach { (mac, rec) ->
+      map.forEach { (mac, rawRec) ->
+        val rec = syncDerivedFlags(rawRec)
         root.put(
           mac,
           JSONObject()
@@ -509,7 +736,13 @@ class ClientPolicyStore(private val context: Context) {
             .put("isExpired", rec.isExpired)
             .put("expiredReason", rec.expiredReason ?: JSONObject.NULL)
             .put("creditRenewalCount", rec.creditRenewalCount)
-            .put("updatedAtMs", rec.updatedAtMs),
+            .put("updatedAtMs", rec.updatedAtMs)
+            .put("pauseReasons", JSONArray(rec.pauseReasons.map { it.name }))
+            .put("lastCounterSource", rec.lastCounterSource ?: JSONObject.NULL)
+            .put("discontinuityCount", rec.discontinuityCount)
+            .put("offlineResumePending", rec.offlineResumePending)
+            .put("lastResumeAttemptMs", rec.lastResumeAttemptMs ?: JSONObject.NULL)
+            .put("activeScheduleIds", JSONArray(rec.activeScheduleIds)),
         )
       }
       return root.toString()
