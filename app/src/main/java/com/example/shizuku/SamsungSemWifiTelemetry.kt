@@ -35,6 +35,9 @@ class SamsungSemWifiTelemetry {
     val detailsSummary: String = "",
     val rawDetailsDump: String = "",
     val source: String = "Unavailable",
+    val pausePropertyName: String? = null,
+    val pauseReadSource: String? = null,
+    val observedAtMs: Long = System.currentTimeMillis(),
   )
 
   data class GlobalQuotaSnapshot(
@@ -247,11 +250,15 @@ class SamsungSemWifiTelemetry {
     macs: Collection<String>,
     dumpsysFallbackLines: List<String> = emptyList(),
   ): Map<String, ClientTelemetryRecord> {
+    val nowMs = System.currentTimeMillis()
+    val maxCallbackAgeMs = 10_000L
     val normalizedMacs = macs.mapNotNull { normalizeMac(it) }.distinct()
     val result = LinkedHashMap<String, ClientTelemetryRecord>()
 
     for (mac in normalizedMacs) {
-      callbackTelemetryByMac[mac]?.let { result[mac] = it }
+      callbackTelemetryByMac[mac]
+        ?.takeIf { nowMs - it.observedAtMs <= maxCallbackAgeMs }
+        ?.let { result[mac] = it }
     }
 
     if (semWifi != null) {
@@ -285,6 +292,9 @@ class SamsungSemWifiTelemetry {
                   rawDetailsDump = existing?.rawDetailsDump ?: "dumpsys sem_wifi pause=$parsedPause",
                   source = existing?.source?.takeIf { it != "Unavailable" }?.let { "$it + dumpsys" }
                     ?: "dumpsys sem_wifi",
+                  pausePropertyName = "dumpsys_line",
+                  pauseReadSource = "dumpsys sem_wifi",
+                  observedAtMs = nowMs,
                 ),
               )
           }
@@ -450,19 +460,22 @@ class SamsungSemWifiTelemetry {
       cur = cur.superclass
     }
 
-    val macCandidate =
-      knownMac
-        ?: findStringProp(props, listOf("mac", "macaddress", "stamac", "deviceaddress"))
-          ?.let { normalizeMac(it) }
+    val embeddedMac =
+      findStringProp(props, listOf("mac", "macaddress", "stamac", "deviceaddress"))
+        ?.let { normalizeMac(it) }
         ?: MAC_REGEX.find(obj.toString())?.value?.let { normalizeMac(it) }
-        ?: return null
+    if (knownMac != null && embeddedMac != null && !embeddedMac.equals(knownMac, ignoreCase = true)) {
+      // Reject mismatched client record so another client's pause bit can never bleed across MACs
+      return null
+    }
+    val macCandidate = knownMac ?: embeddedMac ?: return null
 
     val ip = findStringProp(props, listOf("ip", "ipaddress", "clientip"))
     val devName =
       findStringProp(props, listOf("devicename", "hostname", "clientname", "mdevicename", "dhcpname", "getname"))
         ?.trim()
         ?.takeIf { it.isNotEmpty() && !it.equals("null", true) && !it.equals(macCandidate, true) }
-    val paused = findPausedBooleanProp(props)
+    val pausedMatch = findPausedBooleanPropWithName(props)
     val tx = findLongProp(props, listOf("txbytes", "txdata", "sentbytes", "uploadbytes"))
     val rx = findLongProp(props, listOf("rxbytes", "rxdata", "recvbytes", "receivedbytes", "downloadbytes"))
     val explicitTotal =
@@ -473,6 +486,8 @@ class SamsungSemWifiTelemetry {
     val remainTime = findLongProp(props, listOf("remaintime", "remainingtime", "timeleft"))
 
     val toStrParsed = parseKeyValueString(macCandidate, obj.toString(), source)
+    val finalPaused = pausedMatch?.second ?: toStrParsed?.pausedByPlatform
+    val finalPauseProp = if (pausedMatch != null) pausedMatch.first else toStrParsed?.pausePropertyName
     val summary =
       props.entries.take(12).joinToString(", ") { "${it.key}=${it.value}" }
         .ifBlank { obj.toString().take(200) }
@@ -488,13 +503,16 @@ class SamsungSemWifiTelemetry {
       txBytes = tx ?: toStrParsed?.txBytes,
       rxBytes = rx ?: toStrParsed?.rxBytes,
       totalBytes = total ?: toStrParsed?.totalBytes,
-      pausedByPlatform = paused ?: toStrParsed?.pausedByPlatform,
+      pausedByPlatform = finalPaused,
       dataLimitRaw = dataLimit ?: toStrParsed?.dataLimitRaw,
       timeLimitRaw = timeLimit ?: toStrParsed?.timeLimitRaw,
       remainingTimeRaw = remainTime ?: toStrParsed?.remainingTimeRaw,
       detailsSummary = summary.take(200),
       rawDetailsDump = rawDump,
       source = source,
+      pausePropertyName = finalPauseProp,
+      pauseReadSource = if (finalPaused != null) source else null,
+      observedAtMs = System.currentTimeMillis(),
     )
   }
 
@@ -702,6 +720,9 @@ class SamsungSemWifiTelemetry {
       rawDetailsDump =
         if (incoming.rawDetailsDump.isNotBlank()) incoming.rawDetailsDump else base.rawDetailsDump,
       source = if (incoming.source != "Unavailable") incoming.source else base.source,
+      pausePropertyName = if (incoming.pausedByPlatform != null) incoming.pausePropertyName else base.pausePropertyName,
+      pauseReadSource = if (incoming.pausedByPlatform != null) incoming.pauseReadSource else base.pauseReadSource,
+      observedAtMs = maxOf(incoming.observedAtMs, base.observedAtMs),
     )
   }
 
@@ -747,20 +768,24 @@ class SamsungSemWifiTelemetry {
     return null
   }
 
-  private fun findPausedBooleanProp(props: Map<String, Any?>): Boolean? {
+  private fun findPausedBooleanProp(props: Map<String, Any?>): Boolean? =
+    findPausedBooleanPropWithName(props)?.second
+
+  private fun findPausedBooleanPropWithName(props: Map<String, Any?>): Pair<String, Boolean>? {
     val priorityGroups =
       listOf(
         listOf("isdatapaused", "isclientdatapaused", "getdatapaused", "getdatapausestatus"),
         listOf("misdatapaused", "mdatapaused", "datapaused", "clientdatapaused"),
-        listOf("sharingpaused", "pausesharing", "getpausestate"),
-        listOf("ispaused", "mispaused", "paused"),
+        listOf("sharingpaused", "pausesharing", "getpausestate", "ispausesharing"),
+        listOf("ispaused", "mispaused", "paused", "isclientpaused"),
       )
+    val excludedTokens = listOf("autopause", "support", "capable", "history", "count", "reason", "allow", "can", "enable")
     for (group in priorityGroups) {
       for ((k, v) in props) {
         val kl = k.lowercase()
-        if (kl.contains("autopause") || kl.contains("support") || kl.contains("capable")) continue
-        if (group.any { kl == it || kl.contains(it) }) {
-          parseFlexBoolean(v)?.let { return it }
+        if (excludedTokens.any { kl.contains(it) }) continue
+        if (group.any { kl == it }) {
+          parseFlexBoolean(v)?.let { return k to it }
         }
       }
     }

@@ -407,6 +407,13 @@ fun DnsDomainScreen(
               modifier = Modifier.fillMaxWidth().padding(16.dp),
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+              val enabledRules = dd.rules.count { it.enabled }
+              val pillLabel =
+                if (!enf.active && (enabledRules > 0 || dnsCfg.preset != DnsPreset.SYSTEM)) {
+                  "Saved — not enforced"
+                } else {
+                  enf.state.label
+                }
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -420,21 +427,24 @@ fun DnsDomainScreen(
                   Text("Configured vs Effective Engine", style = MaterialTheme.typography.titleMedium)
                 }
                 StatusPill(
-                  text = enf.state.label,
+                  text = pillLabel,
                   containerColor = stateBg,
                   contentColor = stateFg,
                   modifier = Modifier.testTag("domain_enforcement_state_badge"),
                 )
               }
               KeyValueRow("DNS Configured", dnsCfg.displaySummary(), modifier = Modifier.testTag("dns_configured_summary"))
+              KeyValueRow("Saved Rules", "${dd.rules.size} rule(s) · Gen #${dd.ruleGenerationId}")
+              KeyValueRow("Enabled Rules", "$enabledRules enabled of ${dd.rules.size}")
+              KeyValueRow("Global Switch", if (dd.globalBlockingEnabled) "Enabled" else "Disabled")
               KeyValueRow(
-                "Domain Rules",
-                "${dd.rules.count { it.enabled }}/${dd.rules.size} active · Global=${if (dd.globalBlockingEnabled) "Enabled" else "Disabled"} · Gen #${dd.ruleGenerationId}",
+                "Traffic Path Active",
+                "${enf.effectiveBackendLabel} · ${if (enf.active) "Running" else "Not enforced"}",
+                modifier = Modifier.testTag("effective_backend_row"),
               )
               KeyValueRow(
-                "Effective Engine",
-                "${enf.effectiveBackendLabel} · ${if (enf.active) "Running" else "Inactive"}",
-                modifier = Modifier.testTag("effective_backend_row"),
+                "Verified Client Result",
+                enf.testedClientLabel ?: "None recorded (requires client-side DNS check)",
               )
               KeyValueRow(
                 "Last Check",
@@ -719,6 +729,21 @@ fun DnsDomainScreen(
                 }
               }
 
+              val experimentalUnavailable =
+                selectedEnfMode == DomainEnforcementMode.TEST_TUN_SHIZZY_PORT ||
+                  (selectedEnfMode == DomainEnforcementMode.SAMSUNG_NATIVE_DNS && !cap.samsungNativeDnsSupported)
+              if (experimentalUnavailable) {
+                Text(
+                  text =
+                    if (selectedEnfMode == DomainEnforcementMode.TEST_TUN_SHIZZY_PORT) {
+                      "Saved — not enforced: experimental Test TUN live datapath is unavailable until verified on device. Keep Config Only active."
+                    } else {
+                      "Unsupported on this firmware: no authorized Samsung native DNS/domain setter detected."
+                    },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -731,11 +756,12 @@ fun DnsDomainScreen(
                       onStartEnforcement(selectedEnfMode, selectedEnfMode != DomainEnforcementMode.TEST_TUN_SHIZZY_PORT || dd.testTunOptInConfirmed)
                     }
                   },
+                  enabled = !experimentalUnavailable,
                   modifier = Modifier.weight(1f).testTag("start_domain_enforcement_button"),
                 ) {
                   Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                   Spacer(Modifier.width(4.dp))
-                  Text("Apply / Start")
+                  Text(if (selectedEnfMode == DomainEnforcementMode.CONFIG_ONLY) "Keep Config Only" else "Apply / Start")
                 }
                 OutlinedButton(
                   onClick = onStopEnforcement,

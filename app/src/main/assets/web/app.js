@@ -210,6 +210,7 @@
         const e = new Error(`HTTP ${r.status}: ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}`);
         e.httpStatus = r.status;
         e.apiCode = code;
+        e.payload = json;
         e.retryAfter = Number(r.headers.get('Retry-After') || 0);
         throw e;
       }
@@ -253,6 +254,10 @@
       verificationTimestamp: c.verification_timestamp ?? null,
       verificationProvenance: c.verification_provenance ?? null,
       offlineResumePending: Boolean(c.offline_resume_pending),
+      pendingNativeAction: c.pending_native_action ? String(c.pending_native_action).toUpperCase() : null,
+      pendingActionHalted: Boolean(c.pending_action_halted),
+      pendingActionAttempts: Number(c.pending_action_attempts || 0),
+      pendingActionReason: c.pending_action_reason ?? null,
       enforcement: c.enforcement_status ?? c.enforcement ?? 'NOT_REQUESTED',
       connectivityVerified: c.connectivity_verified ?? 'UNKNOWN',
       policyVersion: Number(c.policy_version || 1),
@@ -354,14 +359,20 @@
         cta = { op: 'resume', label: 'Resume access', cls: 'green', disabled: false };
       }
     } else {
+      const pendingResume = c.offlineResumePending || c.pendingNativeAction === 'RESUME';
       if (c.operationalStatus === 'APPLYING_RESUME' || c.operationalStatus === 'RESUME_REQUESTED') {
         badgeLabel = online ? 'Resuming...' : 'Release requested · Offline';
         badgeTone = 'warn';
+      } else if (nativeConfirmedPaused) {
+        badgeLabel = 'Still paused on Samsung';
+        badgeTone = 'off';
+        reasonText = 'Desired: Allow · Samsung still reports paused';
+        needsAttention = true;
       } else if (!online) {
-        if (c.offlineResumePending) {
-          badgeLabel = 'Release requested · Offline';
+        if (pendingResume) {
+          badgeLabel = 'Release unconfirmed';
           badgeTone = 'warn';
-          reasonText = 'Desired: Allow · Pending verification on reconnect';
+          reasonText = 'Desired: Allow · Pending confirmation on reconnect';
           needsAttention = true;
         } else {
           badgeLabel = 'Offline';
@@ -377,22 +388,31 @@
         badgeTone = 'off';
         reasonText = 'Desired: Allow · Native call reported failure';
         needsAttention = true;
+      } else if (pendingResume) {
+        badgeLabel = 'Release unconfirmed';
+        badgeTone = 'warn';
+        reasonText = 'Desired: Allow · Awaiting native confirmation';
+        needsAttention = true;
       } else {
         badgeLabel = 'Active';
         badgeTone = '';
         reasonText = 'Allowed by policy';
       }
 
-      nativeNote = nativeConfirmedActive
+      nativeNote = nativeConfirmedPaused
+        ? 'Native check: still paused on Samsung despite Allow policy'
+        : nativeConfirmedActive
         ? 'Native check: confirmed active'
         : nativeFailed
         ? 'Native check: failed or contradicted'
         : !online
-        ? (c.offlineResumePending ? 'Native release will verify on reconnect' : 'Device offline')
+        ? (pendingResume ? 'Native release will verify on reconnect' : 'Device offline')
+        : pendingResume
+        ? 'Native check: release awaiting confirmation'
         : 'Native check: unconfirmed';
 
-      if (!online && c.offlineResumePending) {
-        cta = { op: 'allowReconnect', label: 'Retry release', cls: 'green', disabled: false };
+      if (nativeConfirmedPaused || pendingResume) {
+        cta = { op: online ? 'resume' : 'allowReconnect', label: 'Retry release', cls: 'green', disabled: false };
       } else {
         cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
       }
@@ -1623,9 +1643,16 @@
       ? new Date(Number(enf.last_checked_at_ms)).toLocaleTimeString()
       : 'Never tested';
     $('dnsTransportAndCheck').textContent = `${st?.upstream_mode || status?.upstream_mode || '—'} · ${checkedWhen}`;
-    $('dnsStateBadge').textContent = enf?.state_label || 'Not enforced';
+    const savedRules = domainRulesList.length;
+    const enabledRules = domainRulesList.filter((r) => r.enabled).length;
+    const enfInactive = !enf?.active;
+    const dnsCustomConfigured = dns && dns.preset && dns.preset !== 'SYSTEM';
+    const stateLabel = enfInactive && (enabledRules > 0 || dnsCustomConfigured)
+      ? 'Saved — not enforced'
+      : (enf?.state_label || 'Not enforced');
+    $('dnsStateBadge').textContent = stateLabel;
     $('dnsStateBadge').className = `chip ${enfBadgeClass(enf?.state)}`;
-    $('dnsEngineSummaryText').textContent = enf?.summary || 'Saved configuration without active capture backend.';
+    $('dnsEngineSummaryText').textContent = enf?.summary || 'Saved — not enforced. Config Only stores rules without mutating hotspot routing.';
 
     const lims = Array.isArray(enf?.limitations) ? enf.limitations : [];
     $('dnsLimitationsList').innerHTML = lims.length ? lims.map((l) => `• ${esc(l)}`).join('<br>') : '';
@@ -1652,17 +1679,22 @@
     const st = dnsStatusData;
     const rules = domainRulesList.length ? domainRulesList : [];
     const enabledCount = rules.filter((r) => r.enabled).length;
+    const globalEnabled = Boolean(st?.global_blocking_enabled ?? status?.domain_summary?.global_blocking_enabled);
     const enf = st?.enforcement_status || status?.domain_summary?.enforcement_status;
+    const trafficActive = Boolean(enf?.active);
+    const verifiedClient = enf?.tested_client_label || 'None recorded';
 
-    $('domainGlobalSwitch').checked = Boolean(st?.global_blocking_enabled ?? status?.domain_summary?.global_blocking_enabled);
-    $('domainRulesCountSub').textContent = `${enabledCount} active of ${rules.length} rule(s)`;
+    $('domainGlobalSwitch').checked = globalEnabled;
+    $('domainRulesCountSub').textContent = `${enabledCount} enabled of ${rules.length} rule(s) · Global switch: ${globalEnabled ? 'On' : 'Off'}`;
     $('domainRuleCountBadge').textContent = String(rules.length);
 
-    $('domainEnforcementChip').textContent = enf?.state_label || 'Not enforced';
+    const chipLabel = !trafficActive && enabledCount > 0 ? 'Saved — not enforced' : (enf?.state_label || 'Not enforced');
+    $('domainEnforcementChip').textContent = chipLabel;
     $('domainEnforcementChip').className = `chip ${enfBadgeClass(enf?.state)}`;
-    $('domainEnforcementDetail').textContent = enf
-      ? `${enf.effective_backend_label || enf.effective_backend} · ${enf.summary}`
-      : 'Config Only (Not enforced)';
+    $('domainEnforcementDetail').textContent =
+      `Saved: ${rules.length} · Enabled: ${enabledCount} · Global: ${globalEnabled ? 'On' : 'Off'} · ` +
+      `Traffic path: ${trafficActive ? (enf?.effective_backend_label || 'Running') : 'Not enforced'} · ` +
+      `Verified client: ${verifiedClient}`;
     if (st?.enforcement_mode) {
       $('domainEnfModeSelect').value = st.enforcement_mode;
     }
@@ -1826,7 +1858,12 @@
       renderDnsView();
       toast(res.result?.ok ? 'DNS test succeeded.' : `DNS test failed: ${res.result?.error_message || 'error'}`, !res.result?.ok);
     } catch (e) {
-      toast(e.message, true);
+      if (e.payload?.result && dnsStatusData) {
+        dnsStatusData.last_dns_test = e.payload.result;
+        if (e.payload.enforcement_status) dnsStatusData.enforcement_status = e.payload.enforcement_status;
+        renderDnsView();
+      }
+      toast(e.payload?.result?.error_message || e.message, true);
     } finally {
       $('dnsRunTestBtn').disabled = false;
     }
@@ -2292,9 +2329,28 @@
     ];
     const selDays = new Set((existing.days_of_week || []).map(Number));
 
+    const parseHhMm = (val, fallbackH, fallbackM) => {
+      const m = /^(\d{2}):(\d{2})$/.exec(String(val || '').trim());
+      if (!m) return [fallbackH, fallbackM];
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      if (h < 0 || h > 23 || min < 0 || min > 59) return [fallbackH, fallbackM];
+      return [m[1], m[2]];
+    };
+    const [initStartH, initStartM] = parseHhMm(existing.start_time, '22', '00');
+    const [initEndH, initEndM] = parseHhMm(existing.end_time, '07', '00');
+    const hourOpts = (sel) => Array.from({ length: 24 }, (_, i) => {
+      const v = String(i).padStart(2, '0');
+      return `<option value="${v}" ${v === sel ? 'selected' : ''}>${v}</option>`;
+    }).join('');
+    const minOpts = (sel) => Array.from({ length: 60 }, (_, i) => {
+      const v = String(i).padStart(2, '0');
+      return `<option value="${v}" ${v === sel ? 'selected' : ''}>${v}</option>`;
+    }).join('');
+
     modalAction = { op: 'saveSchedule', mac };
     $('modalTitle').textContent = editIdx >= 0 ? 'Edit Access Schedule' : 'Add Access Schedule';
-    $('modalDesc').textContent = `${mac} · Windows crossing midnight (e.g. 22:00 → 07:00) belong to the start day.`;
+    $('modalDesc').textContent = `${mac} · Fixed 24-hour controls (00:00–23:59). Cross-midnight windows belong to the start day.`;
     $('modalExtra').innerHTML = '';
     $('modalFields').innerHTML = `
       <div class="field field-full">
@@ -2314,12 +2370,20 @@
         </div>
       </div>
       <div class="field">
-        <label for="schedStart">From (HH:mm)</label>
-        <input id="schedStart" type="time" value="${esc(existing.start_time || '22:00')}">
+        <label for="schedStartHour">From (24-hour HH:mm)</label>
+        <div class="row" style="gap:6px;flex-wrap:nowrap;">
+          <select id="schedStartHour" aria-label="Start hour (00 to 23)">${hourOpts(initStartH)}</select>
+          <span aria-hidden="true">:</span>
+          <select id="schedStartMin" aria-label="Start minute (00 to 59)">${minOpts(initStartM)}</select>
+        </div>
       </div>
       <div class="field">
-        <label for="schedEnd">Until (HH:mm) <span id="schedNextDayBadge" class="note"></span></label>
-        <input id="schedEnd" type="time" value="${esc(existing.end_time || '07:00')}">
+        <label for="schedEndHour">Until (24-hour HH:mm) <span id="schedNextDayBadge" class="note"></span></label>
+        <div class="row" style="gap:6px;flex-wrap:nowrap;">
+          <select id="schedEndHour" aria-label="End hour (00 to 23)">${hourOpts(initEndH)}</select>
+          <span aria-hidden="true">:</span>
+          <select id="schedEndMin" aria-label="End minute (00 to 59)">${minOpts(initEndM)}</select>
+        </div>
       </div>
       <div class="field field-full">
         <label class="checkbox-row">
@@ -2332,25 +2396,83 @@
         <select id="schedTimezone">
           ${tzList.map((z) => `<option value="${esc(z)}" ${z === existing.timezone ? 'selected' : ''}>${esc(z)}</option>`).join('')}
         </select>
+      </div>
+      <div class="field field-full">
+        <div class="tinycode" id="schedLivePreview"></div>
         <div class="help">After window ends: access resumes only if no other restriction (manual pause or quota) remains.</div>
       </div>
     `;
 
+    const formatDurationText = (durMin) => {
+      const h = Math.floor(durMin / 60);
+      const m = durMin % 60;
+      if (durMin === 1440) return '24 h';
+      if (h === 0) return `${m} min`;
+      if (m === 0) return `${h} h`;
+      return `${h} h ${String(m).padStart(2, '0')} min`;
+    };
     const updateCrossMidnightHint = () => {
-      const s = $('schedStart').value;
-      const e = $('schedEnd').value;
+      const sh = $('schedStartHour').value;
+      const sm = $('schedStartMin').value;
+      const eh = $('schedEndHour').value;
+      const em = $('schedEndMin').value;
       const f24 = $('schedFull24h').checked;
-      $('schedStart').disabled = f24;
-      $('schedEnd').disabled = f24;
-      $('schedNextDayBadge').textContent = !f24 && s && e && s > e ? '(+1 day)' : '';
+      $('schedStartHour').disabled = f24;
+      $('schedStartMin').disabled = f24;
+      $('schedEndHour').disabled = f24;
+      $('schedEndMin').disabled = f24;
+      const selDayNums = Array.from(document.querySelectorAll('#schedDayPicker [data-sched-day].selected'))
+        .map((el) => Number(el.dataset.schedDay)).sort((a, b) => a - b);
+      const dayLabels = selDayNums.map((n) => days.find((d) => d[0] === n)?.[1] || String(n)).join(', ') || 'No days selected';
+      const tz = $('schedTimezone').value;
+      if (f24) {
+        $('schedNextDayBadge').textContent = '';
+        $('schedLivePreview').textContent = `00:00 → 24:00 · 24 h · ${dayLabels} · ${tz}`;
+        return;
+      }
+      const sMin = Number(sh) * 60 + Number(sm);
+      const eMin = Number(eh) * 60 + Number(em);
+      if (sMin === eMin) {
+        $('schedNextDayBadge').textContent = '';
+        $('schedLivePreview').textContent = 'Start and end times must differ (or select Full 24-hour pause).';
+        return;
+      }
+      const cross = eMin < sMin;
+      const dur = cross ? (1440 - sMin) + eMin : (eMin - sMin);
+      $('schedNextDayBadge').textContent = cross ? '(+1 day)' : '';
+      const nowLocal = new Date();
+      let nextNote = '';
+      try {
+        const fmt = new Intl.DateTimeFormat('en-CA', {
+          timeZone: tz,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          weekday: 'short',
+        });
+        const parts = fmt.formatToParts(nowLocal);
+        const y = parts.find((p) => p.type === 'year')?.value;
+        const mo = parts.find((p) => p.type === 'month')?.value;
+        const da = parts.find((p) => p.type === 'day')?.value;
+        const todayStr = `${y}-${mo}-${da}`;
+        const endDate = new Date(nowLocal.getTime() + (cross ? 86400000 : 0));
+        const ep = fmt.formatToParts(endDate);
+        const endStr = `${ep.find((p) => p.type === 'year')?.value}-${ep.find((p) => p.type === 'month')?.value}-${ep.find((p) => p.type === 'day')?.value}`;
+        nextNote = ` · Today sample: ${todayStr} ${sh}:${sm} → ${endStr} ${eh}:${em}`;
+      } catch (_) {}
+      $('schedLivePreview').textContent =
+        `${sh}:${sm} → ${eh}:${em}${cross ? ' (+1 day)' : ''} · ${formatDurationText(dur)} · ${dayLabels} · ${tz}${nextNote}`;
     };
     updateCrossMidnightHint();
-    $('schedStart').addEventListener('change', updateCrossMidnightHint);
-    $('schedEnd').addEventListener('change', updateCrossMidnightHint);
-    $('schedFull24h').addEventListener('change', updateCrossMidnightHint);
+    ['schedStartHour', 'schedStartMin', 'schedEndHour', 'schedEndMin', 'schedFull24h', 'schedTimezone'].forEach((id) => {
+      $(id).addEventListener('change', updateCrossMidnightHint);
+    });
     $('schedDayPicker').addEventListener('click', (ev) => {
       const btn = ev.target.closest('[data-sched-day]');
-      if (btn) btn.classList.toggle('selected');
+      if (btn) {
+        btn.classList.toggle('selected');
+        updateCrossMidnightHint();
+      }
     });
 
     $('confirmModal').textContent = 'Save schedule';
@@ -2373,6 +2495,7 @@
         await refresh();
       } catch (e) {
         toast(e.message, true);
+        await refresh();
       }
       return;
     }
@@ -2387,6 +2510,7 @@
         await refresh();
       } catch (e) {
         toast(e.message, true);
+        await refresh();
       }
       return;
     }
@@ -2527,8 +2651,20 @@
         const enabled = $('schedEnabled').checked;
         const label = $('schedLabel').value.trim();
         const full24h = $('schedFull24h').checked;
-        const startTime = $('schedStart').value || '22:00';
-        const endTime = $('schedEnd').value || '07:00';
+        const sh = $('schedStartHour').value;
+        const sm = $('schedStartMin').value;
+        const eh = $('schedEndHour').value;
+        const em = $('schedEndMin').value;
+        const startTime = full24h ? '00:00' : `${sh}:${sm}`;
+        const endTime = full24h ? '00:00' : `${eh}:${em}`;
+        if (!full24h) {
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)) {
+            throw new Error('Select valid 24-hour times in HH:mm format (00:00–23:59).');
+          }
+          if (startTime === endTime) {
+            throw new Error('Start and end times must differ (or enable Full 24-hour pause).');
+          }
+        }
         const timezone = $('schedTimezone').value;
 
         const baseObj = scheduleEditIndex >= 0 && scheduleModalList[scheduleEditIndex]
@@ -2669,6 +2805,11 @@
           'Manual pause cleared, but another restriction (quota, time, or active schedule) remains enforced.',
           true
         );
+        await refresh();
+        return;
+      } else if (e.httpStatus === 409 || e.httpStatus === 502 || e.httpStatus === 503) {
+        modalClose();
+        toast(e.message, true);
         await refresh();
         return;
       }

@@ -406,14 +406,42 @@ private fun ClientCardItem(
         }
       }
 
-      // Single Contextual Primary Action: Pause / Resume / Allow Reconnect (disabled while in-flight)
+      // Single Contextual Primary Action: Pause / Resume / Retry Release / Allow Reconnect (disabled while in-flight)
       val isInFlightUi = client.operationalStatus.isInFlightRequest
+      val isAllowStillPaused =
+        !isInFlightUi &&
+          client.desiredSharing == SharingAuthState.ACTIVE &&
+          client.pauseState == PauseObservedState.PAUSED_VERIFIED
+      val isAllowUnconfirmed =
+        !isInFlightUi &&
+          client.desiredSharing == SharingAuthState.ACTIVE &&
+          !isAllowStillPaused &&
+          (client.offlineResumePending || client.pendingNativeAction == "RESUME") &&
+          client.pauseState != PauseObservedState.SHARING_ACTIVE
       val isPausedUi =
-        client.operationalStatus.isPausedDisplay ||
+        isAllowStillPaused ||
+          client.operationalStatus.isPausedDisplay ||
           client.pauseState == PauseObservedState.PAUSED_VERIFIED ||
           (!isInFlightUi && client.desiredSharing == SharingAuthState.PAUSED)
       val canInvokeOfflineOrOnline =
         canInvokePause || !client.isCurrentlyAssociated
+
+      if (isAllowStillPaused) {
+        Text(
+          text = "Still paused on Samsung — desired access is Allow.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.error,
+          modifier = Modifier.testTag("mismatch_still_paused_${client.associationMac}"),
+        )
+      } else if (isAllowUnconfirmed) {
+        Text(
+          text = "Release unconfirmed — awaiting native confirmation.",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.tertiary,
+          modifier = Modifier.testTag("mismatch_release_unconfirmed_${client.associationMac}"),
+        )
+      }
+
       if (isPausedUi) {
         Button(
           onClick = { if (!client.isCurrentlyAssociated) onAllowReconnect() else onResume() },
@@ -426,6 +454,7 @@ private fun ClientCardItem(
             text =
               when {
                 isInFlightUi -> "Resuming..."
+                isAllowStillPaused -> "Retry release"
                 !client.isCurrentlyAssociated -> "Allow Reconnect"
                 else -> stringResource(R.string.action_resume_sharing)
               },
@@ -434,14 +463,19 @@ private fun ClientCardItem(
           )
         }
       } else {
-        if (client.offlineResumePending && !client.isCurrentlyAssociated) {
+        if (isAllowUnconfirmed) {
           OutlinedButton(
-            onClick = onAllowReconnect,
+            onClick = { if (!client.isCurrentlyAssociated) onAllowReconnect() else onResume() },
+            enabled = canInvokeOfflineOrOnline,
             modifier = Modifier.fillMaxWidth().testTag("allow_reconnect_${client.associationMac}"),
           ) {
             Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
-            Text("Retry Reconnect Release", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+              text = if (!client.isCurrentlyAssociated) "Retry Reconnect Release" else "Retry release",
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
         }
         Button(

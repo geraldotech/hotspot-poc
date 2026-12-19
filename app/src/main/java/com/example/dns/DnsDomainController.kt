@@ -70,6 +70,13 @@ class DnsDomainController(
         store.saveRollbackJournal(pending, previousPreferTestNetworks)
       }
 
+      override suspend fun isDatapathReady(): Result<Unit> =
+        Result.failure(
+          UnsupportedOperationException(
+            "Test TUN live socket/datapath handoff requires on-device TestNetworkManager TUN FD verification before claiming active packet capture.",
+          ),
+        )
+
       override suspend fun startTestTunDatapath(
         dnsConfig: DnsSettings,
         filterEngine: DomainFilterEngine,
@@ -89,7 +96,7 @@ class DnsDomainController(
         }
         return Result.failure(
           UnsupportedOperationException(
-            "Test TUN live socket/datapath handoff requires on-device S23 Ultra TestNetworkManager TUN FD verification before claiming active packet capture.",
+            "Test TUN live socket/datapath handoff requires on-device TestNetworkManager TUN FD verification before claiming active packet capture.",
           ),
         )
       }
@@ -121,8 +128,16 @@ class DnsDomainController(
       val snap = filterEngine.replaceAllRules(persisted.globalBlockingEnabled, persisted.rules)
       if (persisted.rollbackPending) {
         logger.logInfo("DNS_ROLLBACK", "Recovering pending Test Network rollback from previous session.")
-        bridge.setPreferTestNetworks(false)
-        store.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+        val rollbackRes = runCatching { bridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+        if (rollbackRes.isSuccess) {
+          store.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+        } else {
+          logger.logInfo(
+            "DNS_ROLLBACK_ERROR",
+            "Rollback failed; keeping rollback journal pending: ${rollbackRes.exceptionOrNull()?.message ?: "unknown"}",
+          )
+          store.saveRollbackJournal(pending = true, previousPreferTestNetworks = persisted.previousPreferTestNetworks)
+        }
       }
       val cap = probeCapabilitiesInternal()
       val initialStatus =
@@ -203,6 +218,7 @@ class DnsDomainController(
         engine = state.enforcementStatus.effectiveBackend.wireName,
         forceConfigAudit = true,
       )
+      coordinator.invalidateClientVerification()
       val nextStatus =
         if (state.enforcementStatus.active) {
           coordinator.startOrApply(state.enforcementMode, normalized, state.rules).status
@@ -354,14 +370,17 @@ class DnsDomainController(
                 checkedAtMs = nowMs,
               )
             else -> {
-              coordinator.markClientVerified("Connected Hotspot Client", nowMs)
+              // Presence of an associated client alone never proves DNS filtering is enforced.
               DnsTestResult(
-                ok = true,
+                ok = false,
                 target = DnsTestTarget.HOTSPOT_CLIENT_DNS,
                 targetLabel = "Hotspot Client DNS Check",
                 testedServers = servers,
                 hostname = host,
-                scopeNote = "Verified against active ${enf.effectiveBackendLabel} enforcement.",
+                scopeNote =
+                  "Unverified: backend ${enf.effectiveBackendLabel} reports active with connected client(s), " +
+                    "but no client-observed DNS query result has been recorded. Run lookup directly on a connected client.",
+                errorMessage = "Client-side DNS query observation required to verify enforcement.",
                 checkedAtMs = nowMs,
               )
             }
@@ -373,10 +392,7 @@ class DnsDomainController(
       updateStateLocked(
         state.copy(
           lastDnsTest = res,
-          enforcementStatus = coordinator.currentStatus().copy(
-            testedClientLabel = if (res.target == DnsTestTarget.HOTSPOT_CLIENT_DNS && res.ok) "Connected Hotspot Client" else state.enforcementStatus.testedClientLabel,
-            lastCheckedAtMs = res.checkedAtMs,
-          ),
+          enforcementStatus = coordinator.currentStatus().copy(lastCheckedAtMs = res.checkedAtMs),
         ),
       )
     }

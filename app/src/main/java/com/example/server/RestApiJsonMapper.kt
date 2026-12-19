@@ -113,6 +113,8 @@ internal object RestApiJsonMapper {
   ): String =
     JSONObject()
       .put("ok", res.ok)
+      .put("schedule_saved", res.scheduleSaved)
+      .put("policy_action_failed", res.policyResult != null && !res.policyResult.ok)
       .put("request_id", requestId)
       .put("timestamp_ms", nowMs)
       .put("operation_id", res.operationId)
@@ -128,14 +130,17 @@ internal object RestApiJsonMapper {
           put("pause_reasons", JSONArray(polRes.pauseReasons.map { it.wireName }))
           put("native_verification", polRes.nativeVerification)
           put("enforcement_status", polRes.enforcementVerdict.wireName)
+          polRes.reasonNote?.let { put("reason", it) }
           polRes.client?.let { put("client", clientToJson(it, nowMs)) }
         }
-        if (res.errorCode != null) {
+        val errCode = res.errorCode ?: res.policyResult?.takeIf { !it.ok }?.errorCode
+        val errMsg = res.errorMessage ?: res.policyResult?.takeIf { !it.ok }?.errorMessage
+        if (errCode != null) {
           put(
             "error",
             JSONObject()
-              .put("code", res.errorCode)
-              .put("message", res.errorMessage ?: "Schedule update failed"),
+              .put("code", errCode)
+              .put("message", errMsg ?: "Schedule update failed"),
           )
         }
       }
@@ -510,6 +515,10 @@ internal object RestApiJsonMapper {
       .put("verification_timestamp", client.nativeVerificationTimestampMs ?: JSONObject.NULL)
       .put("verification_provenance", client.nativeVerificationProvenance ?: JSONObject.NULL)
       .put("offline_resume_pending", client.offlineResumePending)
+      .put("pending_native_action", client.pendingNativeAction ?: JSONObject.NULL)
+      .put("pending_action_halted", client.pendingActionHalted)
+      .put("pending_action_attempts", client.pendingActionAttempts)
+      .put("pending_action_reason", client.pendingActionReason ?: JSONObject.NULL)
       .put("connectivity_verified", client.connectivityStatus.wireName)
       .put("enforcement_status", client.enforcementVerdict.wireName)
       .put(

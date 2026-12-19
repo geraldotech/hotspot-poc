@@ -342,6 +342,13 @@ data class ClientPolicyRecord(
   val offlineResumePending: Boolean = false,
   val lastResumeAttemptMs: Long? = null,
   val activeScheduleIds: List<String> = emptyList(),
+  val pendingNativeAction: String? = null,
+  val pendingActionVersion: Long = 0L,
+  val pendingActionOpId: String? = null,
+  val pendingActionAttempts: Int = 0,
+  val pendingActionNextRetryAtMs: Long? = null,
+  val pendingActionHalted: Boolean = false,
+  val pendingActionReason: String? = null,
 ) {
   val effectivePauseReasons: Set<PauseReason>
     get() {
@@ -455,6 +462,10 @@ data class TestClient(
   val offlineResumePending: Boolean = false,
   val scheduleSummary: ClientScheduleSummary? = null,
   val nextScheduleTransition: ScheduleTransition? = null,
+  val pendingNativeAction: String? = null,
+  val pendingActionHalted: Boolean = false,
+  val pendingActionAttempts: Int = 0,
+  val pendingActionReason: String? = null,
 )
 
 data class SoftApConfigSummary(

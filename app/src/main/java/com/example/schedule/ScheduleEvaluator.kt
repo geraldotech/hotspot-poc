@@ -346,4 +346,81 @@ object ScheduleEvaluator {
     val actionLabel = if (transition.action == "PAUSE") "Pause" else "Resume"
     return "$dayPart $timePart — $actionLabel (${transition.timezoneId})"
   }
+
+  /**
+   * Computes exact window duration in minutes and whether end falls on the next calendar day.
+   * Examples:
+   * - 10:37 -> 10:40 = 3 min (same day)
+   * - 22:37 -> 10:40 = 723 min (+1 day)
+   * - 23:59 -> 00:01 = 2 min (+1 day)
+   */
+  fun computeDurationMinutes(startTime: String, endTime: String, fullDay24h: Boolean = false): Int? {
+    if (fullDay24h) return 1440
+    val s = parseTimeMinutes(startTime) ?: return null
+    val e = parseTimeMinutes(endTime) ?: return null
+    if (s == e) return null
+    return if (e > s) e - s else (1440 - s) + e
+  }
+
+  fun formatDurationLabel(durationMinutes: Int): String {
+    val h = durationMinutes / 60
+    val m = durationMinutes % 60
+    return when {
+      durationMinutes == 1440 -> "24 h"
+      h == 0 -> "$m min"
+      m == 0 -> "$h h"
+      else -> String.format(Locale.US, "%d h %02d min", h, m)
+    }
+  }
+
+  fun formatWindowPreview(
+    startTime: String,
+    endTime: String,
+    fullDay24h: Boolean,
+    daysOfWeek: List<Int>,
+    timezoneId: String,
+    nowMs: Long = System.currentTimeMillis(),
+  ): String {
+    if (daysOfWeek.isEmpty()) return "Select at least one weekday."
+    val tzClean = normalizeTimezoneId(timezoneId) ?: return "Invalid timezone: $timezoneId"
+    if (fullDay24h) {
+      val daysText = daysOfWeek.sorted().joinToString(", ") { dayShortName(it) }
+      return "00:00 → 24:00 · 24 h · $daysText · $tzClean"
+    }
+    val dur = computeDurationMinutes(startTime, endTime, false)
+      ?: return "Enter valid 24-hour HH:mm times (start and end must differ)."
+    val cross = isCrossMidnight(startTime, endTime, false)
+    val daysText = daysOfWeek.sorted().joinToString(", ") { dayShortName(it) }
+    val dayOffset = if (cross) " (+1 day)" else ""
+    val previewWindow =
+      ScheduleWindow(
+        id = "preview",
+        mac = "00:00:00:00:00:00",
+        enabled = true,
+        label = "preview",
+        startTime = startTime.trim(),
+        endTime = endTime.trim(),
+        fullDay24h = false,
+        daysOfWeek = daysOfWeek.toSet(),
+        timezoneId = tzClean,
+      )
+    val next = computeNextTransition(listOf(previewWindow), nowMs)
+    val nextText =
+      next?.let {
+        val tz = TimeZone.getTimeZone(tzClean)
+        val cal = GregorianCalendar(tz).apply { timeInMillis = it.atMs }
+        val dateStr =
+          String.format(
+            Locale.US,
+            "%04d-%02d-%02d %02d:%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH),
+            cal.get(Calendar.HOUR_OF_DAY),
+            cal.get(Calendar.MINUTE),
+          )
+        " · Next ${if (it.action == "PAUSE") "pause" else "resume"}: $dateStr"
+      }.orEmpty()
+    return "${startTime.trim()} → ${endTime.trim()}$dayOffset · ${formatDurationLabel(dur)} · $daysText · $tzClean$nextText"
+  }
 }

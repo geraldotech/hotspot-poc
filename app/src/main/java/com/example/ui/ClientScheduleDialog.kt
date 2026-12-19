@@ -169,11 +169,14 @@ fun ClientScheduleDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
               ) {
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                  val windowDuration = ScheduleEvaluator.computeDurationMinutes(w.startTime, w.endTime, w.fullDay24h)
                   Text(
                     text =
                       w.label.ifBlank { "Window #${idx + 1}" } +
-                        if (w.fullDay24h) " · All day (24h)"
-                        else " · ${w.startTime}–${w.endTime}" + if (windowCrosses) " (+1 day)" else "",
+                        if (w.fullDay24h) " · All day (24 h)"
+                        else " · ${w.startTime}–${w.endTime}" +
+                          (if (windowCrosses) " (+1 day)" else "") +
+                          (windowDuration?.let { " · ${ScheduleEvaluator.formatDurationLabel(it)}" }.orEmpty()),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                   )
@@ -311,6 +314,40 @@ fun ClientScheduleDialog(
           modifier = Modifier.fillMaxWidth().testTag("schedule_timezone_input"),
         )
 
+        val previewText =
+          remember(startInput, endInput, fullDay24h, daysSet, timezoneInput) {
+            ScheduleEvaluator.formatWindowPreview(
+              startTime = startInput,
+              endTime = endInput,
+              fullDay24h = fullDay24h,
+              daysOfWeek = daysSet.toList(),
+              timezoneId = timezoneInput.trim().ifBlank { TimeZone.getDefault().id },
+            )
+          }
+
+        Surface(
+          color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+          shape = RoundedCornerShape(8.dp),
+          modifier = Modifier.fillMaxWidth().testTag("schedule_live_preview_card"),
+        ) {
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            Text(
+              text = "Live 24-hour preview",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              text = previewText,
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.testTag("schedule_live_preview_text"),
+            )
+          }
+        }
+
         validationError?.let { err ->
           Text(
             text = err,
@@ -321,6 +358,16 @@ fun ClientScheduleDialog(
 
         OutlinedButton(
           onClick = {
+            val trimmedStart = startInput.trim()
+            val trimmedEnd = endInput.trim()
+            if (!fullDay24h) {
+              if (ScheduleEvaluator.parseTimeMinutes(trimmedStart) == null ||
+                ScheduleEvaluator.parseTimeMinutes(trimmedEnd) == null
+              ) {
+                validationError = "Enter strict 24-hour times in HH:mm format (00:00–23:59)."
+                return@OutlinedButton
+              }
+            }
             val nowMs = System.currentTimeMillis()
             val candidate =
               ScheduleWindow(
@@ -328,8 +375,8 @@ fun ClientScheduleDialog(
                 mac = client.associationMac,
                 enabled = true,
                 label = labelInput.trim().ifBlank { "Access Schedule" },
-                startTime = if (fullDay24h) "00:00" else startInput.trim(),
-                endTime = if (fullDay24h) "00:00" else endInput.trim(),
+                startTime = if (fullDay24h) "00:00" else trimmedStart,
+                endTime = if (fullDay24h) "00:00" else trimmedEnd,
                 fullDay24h = fullDay24h,
                 daysOfWeek = daysSet,
                 timezoneId = timezoneInput.trim().ifBlank { TimeZone.getDefault().id },

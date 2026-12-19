@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.14 (`versionCode = 14`, `versionName = "0.14"`)
+
+### Fixed — Scheduled Resume Reliability, Truthful Verification, 24-Hour Editor & DNS Honesty
+- **Durable Pending Native Action & Lost Scheduled Resume (`HotspotModels.kt`, `ClientPolicyStore.kt`, `HotspotPolicyBackend.kt`, `HotspotRepository.kt`):**
+  - Added versioned durable pending action state (`pendingNativeAction`, `pendingActionVersion`, `pendingActionOpId`, `pendingActionAttempts`, `pendingActionNextRetryAtMs`, `pendingActionHalted`, `pendingActionReason`) with legacy migration of `offlineResumePending = true` into `pendingNativeAction = "RESUME"`.
+  - Fixed `applyScheduleEvaluation` so ending a scheduled pause always queues a durable `RESUME` (both online and offline) without bumping `lastResumeAttemptMs` before dispatch; prevented auto-release of untouched default `ALLOW` records and held paused clients with `RESUME_HELD` when another restriction remains.
+  - Eliminated nested `refreshSnapshotOnly()` deadlocks inside `perMacMutex` by using `rebuildClientsStateFromStores`, and retained latest verified native pause state (`lastObservedPausedByMac`) so subsequent store rebuilds never downgrade `PAUSED_VERIFIED` back to `CALL_SUCCEEDED_PAUSE_UNVERIFIED`.
+- **Verification Readback Backoff & Telemetry Provenance (`VerificationMonitor.kt`, `SamsungSemWifiTelemetry.kt`):**
+  - Replaced fixed retry loops with monotonic deadline backoff (`0, 500, 1000, 2000, 5000 ms`) stopping early on trusted readback, recording `ReadbackSample` traces.
+  - Rejected mismatched embedded MACs in `SamsungSemWifiTelemetry`, expired cached callback entries older than 10s, and tightened pause boolean property matching to avoid false positives (`autoPauseEnabled`, `pauseSupported`).
+- **Truthful Lifecycle Events, Error Propagation & Status (`HotspotRepository.kt`, `RestApiJsonMapper.kt`, `ClientsTab.kt`, `app.js`):**
+  - Emitted `SCHEDULE_STARTED`, `SCHEDULE_ENDED`, `RESUME_HELD`, `PAUSE_REQUESTED`, `RESUME_REQUESTED`, `PAUSE_PENDING`, `RESUME_PENDING`, `PAUSE_CONFIRMED`, `RESUME_CONFIRMED`, `PAUSE_FAILED`, and `RESUME_FAILED` with shared `opId` separating `postCall` vs `finalSample`.
+  - Propagated nested policy failures (`schedule_saved`, `policy_action_failed`, `errorCode`) from schedule PUT/DELETE/override, refreshed web state on `409`/`502`/`503`, and rendered `"Still paused on Samsung"` + `Retry release` on `ALLOW + PAUSED_VERIFIED` mismatches.
+- **Locale-Independent 24-Hour Schedule Editor (`app.js`, `ClientScheduleDialog.kt`, `ScheduleEvaluator.kt`):**
+  - Replaced browser-dependent `<input type="time">` with fixed 24-hour hour (`00–23`) and minute (`00–59`) selectors, removed silent `22:00`/`07:00` save fallbacks, and added live duration / `(+1 day)` / weekday / next-date / IANA timezone preview verified under `en-US` and `pt-BR`.
+- **DNS & Domain Filtering Truthfulness & Rollback Journal Safety (`DomainEnforcementBackend.kt`, `DnsDomainController.kt`, `DnsDomainRestHandler.kt`, `DnsDomainScreen.kt`, `app.js`, `index.html`):**
+  - Added `isDatapathReady()` preflight before touching `setPreferTestNetworks`, properly unwrapped rollback `Result`s, and kept the rollback journal `pending = true` whenever restoration fails (including on startup recovery).
+  - Removed presence-based false `markClientVerified` in `DnsDomainController.runDnsTest(HOTSPOT_CLIENT_DNS)` and returned honest HTTP `409`/`502` + `ok: false` payloads from `POST /api/v1/dns/test`.
+  - Separated saved rules / enabled rules / global switch / traffic path active / verified client result across Android and Web UI, renamed `"active"` rule counts to `"enabled"`, and labeled inactive rules `"Saved — not enforced"`.
+
 ## v0.13 (`versionCode = 13`, `versionName = "0.13"`)
 
 ### Added — Per-Client Access Schedules, Offline Reconnect Intent & Web Control Center Redesign

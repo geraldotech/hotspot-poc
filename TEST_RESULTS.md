@@ -1,25 +1,29 @@
-# Test Results — Galaxy Hotspot Manager v0.13
+# Test Results — Galaxy Hotspot Manager v0.14
 
-**Artifact:** `/GalaxyHotspotManager-POC-v0.13.apk` (`versionCode = 13`, `versionName = "0.13"`, `applicationId = com.aistudio.hotspotpoc.kxmpzq`)  
-**APK Byte Size:** `20428889` bytes  
-**APK SHA-256:** `baf91607f142579a482fe286a5664e4a52a203fbb4125702ef3aa29c6ada2c4f`  
-**Bundled Assets Verified in APK:**
-- `assets/web/index.html` (`36851` bytes)
-- `assets/web/styles.css` (`26239` bytes)
-- `assets/web/app.js` (`129585` bytes — syntax-checked via `node --check`)
+**Artifact:** `/GalaxyHotspotManager-POC-v0.14.apk` (`versionCode = 14`, `versionName = "0.14"`, `applicationId = com.aistudio.hotspotpoc.kxmpzq`)  
+**APK Byte Size:** `20282373` bytes  
+**APK SHA-256:** `ebc4c16415380ab01a0993ad73e13da9789ef27f4d5a6c6039ba69dd75b54a79`  
+**Build & Test Command:** `node --check app/src/main/assets/web/app.js && ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain` (offline Robolectric SDK 36; execution tier: `UNIT`)  
+**Automated Result:** `78 / 78` passed (`0` failures, `0` errors, `0` skipped)  
+**Physical Device Status:** No physical Samsung Galaxy S23 Ultra (`SM-S918B`) or ADB emulator is attached in this cloud environment. Real RF enforcement on `swlan0` (both **Cellular** and **Wi-Fi Sharing** modes), live `SemWifiManager` readback timing, Android 14 `AlarmManager` wakeups under One UI battery optimization, `TestNetworkManager` / `setPreferTestNetworks`, and Tailscale coexistence remain **`PENDING_ON_DEVICE_VALIDATION`**.
 
-**Build & Test Command:** `./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain` (offline Robolectric SDK 36; execution tier: `UNIT`)  
-**Documentation Artifacts:** `/README.md`, `/CHANGELOG.md`, `/docs/openapi-v1.yaml`, `/docs/REST_API.md`, `/docs/SECURITY_THREAT_MODEL.md`  
-**Physical Device Status:** No physical Samsung Galaxy S23 Ultra (`SM-S918B`) or ADB emulator is attached in this cloud build environment. Physical RF enforcement on `swlan0`, live `SemWifiManager` readback on reconnect, real Android 14 `AlarmManager` exact/inexact wakeups under One UI battery optimization, `TestNetworkManager` / `setPreferTestNetworks` behavior, and Tailscale coexistence remain **`PENDING_ON_DEVICE_VALIDATION`**.
+### Owner-Supervised Real-Device Acceptance Checklist (`PENDING_ON_DEVICE_VALIDATION`)
+1. Cellular Hotspot: short scheduled pause `10:37 → 10:40`, verify pause at start and automatic unpause at end without touching an unrelated client.
+2. Wi-Fi Sharing Hotspot: repeat manual pause/resume and scheduled resume; confirm honest `"Wi-Fi Sharing: no measurement available"` when counters are absent.
+3. Offline reconnect: pause/schedule while disconnected, trigger `Allow reconnect` (`202 Accepted`), reconnect client, verify native release & `RESUME_CONFIRMED` event.
+4. Contradiction check: confirm `"Still paused on Samsung"` + `Retry release` appears when desired access is `ALLOW` but native UI remains paused.
+5. Schedule editor: verify `en-US` and `pt-BR` devices both render fixed 24-hour selectors and exact previews (`10:37 → 10:40 · 3 min`, `22:37 → 10:40 (+1 day) · 12 h 03 min`, `23:59 → 00:01 (+1 day) · 2 min`).
+6. DNS & Domain Blocking: confirm `CONFIG_ONLY` displays `"Saved — not enforced"`, `"enabled"` rule counts, and `HOTSPOT_CLIENT_DNS` check stays unverified until observed on a client.
 
 ---
 
-## 1. Automated Local JVM, Loopback HTTP & Robolectric Suite (`70 / 70` Passed — `UNIT`)
+## 1. Automated Local JVM, Loopback HTTP & Robolectric Suite (`78 / 78` Passed — `UNIT`)
 
-Executed offline against Robolectric SDK 36 with `0` failures, `0` errors, and `0` skipped tests. All tests below belong to execution tier `UNIT` (using fake `ISoftApPrivilegedService` stubs for Shizuku Binder IPC and real local loopback TCP `ServerSocket`s for `EmbeddedRestServer` + `assets/web/` verification):
+Executed offline against Robolectric SDK 36 with `0` failures, `0` errors, and `0` skipped tests. All tests below belong to execution tier `UNIT` (fake `ISoftApPrivilegedService` stubs for Shizuku Binder IPC and real local loopback TCP `ServerSocket`s):
 
 | Test Suite | Tier | Tests | Passed | Failed | Skipped | Key Verified Coverage |
 |---|---|---:|---:|---:|---:|---|
+| `com.example.HotspotV014StabilizationTest` | `UNIT` | 8 | 8 | 0 | 0 | **v0.14 Stabilization:** (1) Schedule end durable resume across poll/alarm/concurrent triggers without touching default `ALLOW` Client B + `RESUME_HELD` under manual pause; (2) Legacy `offlineResumePending` -> `pendingNativeAction = "RESUME"` migration; (3) `VerificationMonitor` monotonic deadline backoff (`0, 500, 1000, 2000, 5000 ms`) with early stop; (4) `SamsungSemWifiTelemetry` embedded MAC mismatch rejection & strict pause property matching; (5) Schedule DELETE contradiction failure propagation (`409`, `schedule_saved=true`, `policy_action_failed=true`) & truthful `ALLOW + PAUSED_VERIFIED -> FAILED` status; (6) `ScheduleEvaluator` fixed 24-hour previews in `en-US` & `pt-BR` + web asset checks (no `type="time"`, no `"active of"`); (7) `TestTunDomainBackend` preflight guard & rollback journal kept pending on failure; (8) `DnsDomainController` & `POST /api/v1/dns/test` never mark client verified from presence alone (`409 CLIENT_DNS_UNVERIFIED`) |
 | `com.example.HotspotV013ScheduleOfflineResumeTest` | `UNIT` | 7 | 7 | 0 | 0 | **v0.13 Schedules, Offline Resume, 3-Dimension State & Web Redesign:** (1) `VerificationMonitor` separation of `UNVERIFIED_DISCONNECTED`, `NATIVE_NOT_PAUSED` contradiction, offline resume, and confirmed online states; (2) Offline pause idempotency (never `409`), `POST /allow-reconnect` `202 Accepted`, `offlineResumePending` persistence across repository restart, and automatic reconnect reconciliation; (3) Independent `PauseReason` OR composition (`MANUAL_PAUSE` preserved after credit grant + `SCHEDULE`); (4) `ScheduleEvaluator` exact boundaries, cross-midnight start-day attribution, overlapping OR windows, temporary override, DST spring-forward, and validation (`EQUAL_START_END`, `INVALID_TIMEZONE`); (5) Authenticated `GET`/`PUT`/`DELETE /schedules` & `POST /schedules/override` + `schedule_precision`; (6) Compose UI offline `Allow Reconnect`, `Schedule` button, and Settings `Android 14 Schedule Timing` exact-alarm card; (7) Redesigned `assets/web/` controls (`Needs attention`, `#dns`, `--bg: #0b0e14`, `/schedules`, `/allow-reconnect`, `"Wi-Fi Sharing: no measurement available"`, `"Available: Unlimited"`) & absence of forbidden strings (`S23 Ultra`, `Não verificado`, `Not Verified`) |
 | `com.example.HotspotV012DnsDomainUiTest` | `UNIT` | 7 | 7 | 0 | 0 | **v0.12 DNS, Domain Blocking, Host Telemetry & UI Hierarchy:** Presets & custom IP literal validation, `DomainNormalizer` & `RuleSnapshot` atomicity, DNS wire parser & SNI classifier, `TestTunDomainBackend` opt-in/rollback/Tailscale guard, `HostDeviceMonitor`, `/api/v1/dns/*` + `/domains/*`, and Compose 5-tab UI + contextual in-flight `pause_client_*` state |
 | `com.example.HotspotV011ReliabilityTest` | `UNIT` | 9 | 9 | 0 | 0 | **v0.11 Reliability, Security & Multi-Interface:** Room `MIGRATION_1_2`, Day-1 `0L` baseline, `COUNTER_DISCONTINUITY` & `COUNTER_UNAVAILABLE`, `PauseReason` precedence + `409 POLICY_LIMIT_STILL_ACTIVE`, `GET`/`PUT /api/v1/settings/enforcement-mode`, fail-closed Keystore sessions, `SELECTED_INTERFACES` multi-listener binding |

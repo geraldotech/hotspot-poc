@@ -35,6 +35,7 @@ interface TestNetworkPlatformBridge {
   suspend fun probeCapabilities(): DomainCapabilityProbeResult
   suspend fun setPreferTestNetworks(prefer: Boolean): Result<Boolean>
   suspend fun saveRollbackJournal(pending: Boolean, previousPreferTestNetworks: Boolean?)
+  suspend fun isDatapathReady(): Result<Unit> = Result.success(Unit)
   suspend fun startTestTunDatapath(
     dnsConfig: DnsSettings,
     filterEngine: DomainFilterEngine,
@@ -66,17 +67,29 @@ class ConfigOnlyDomainBackend(
         active = false,
         partialCoverage = false,
         reasonCode = "CONFIG_ONLY_SAVED",
-        summary = "Configured — not enforced. Config Only mode stores DNS/domain rules without mutating hotspot routing.",
+        summary =
+          if (config.preset == DnsPreset.SYSTEM && enabledCount == 0) {
+            "Not enforced. Config Only mode stores DNS/domain rules without mutating hotspot routing."
+          } else {
+            "Saved — not enforced. Config Only mode stores DNS/domain rules ($enabledCount enabled) without mutating hotspot routing."
+          },
       )
     _status.value = status
     return BackendActivationResult(ok = true, status = status)
   }
 
   override suspend fun updateRules(rules: List<DomainRule>): BackendActivationResult {
+    val enabledCount = rules.count { it.enabled }
     val next =
       _status.value.copy(
-        state = if (rules.any { it.enabled }) DomainEnforcementState.SAVED else DomainEnforcementState.NOT_ENFORCED,
-        summary = "Configured — not enforced (${rules.count { it.enabled }} enabled rules stored).",
+        state = if (enabledCount > 0) DomainEnforcementState.SAVED else DomainEnforcementState.NOT_ENFORCED,
+        testedClientLabel = null,
+        summary =
+          if (enabledCount > 0) {
+            "Saved — not enforced ($enabledCount enabled rule(s) stored)."
+          } else {
+            "Not enforced ($enabledCount enabled rule(s) stored)."
+          },
       )
     _status.value = next
     return BackendActivationResult(ok = true, status = next)
@@ -262,57 +275,101 @@ class TestTunDomainBackend(
       )
     }
 
+    val readyRes = runCatching { platformBridge.isDatapathReady() }.getOrElse { Result.failure(it) }
+    if (readyRes.isFailure) {
+      val reason = readyRes.exceptionOrNull()?.message ?: "Test Network TUN datapath is not implemented/verified."
+      val unavailable =
+        DomainEnforcementStatus(
+          configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
+          effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
+          state = DomainEnforcementState.UNSUPPORTED,
+          active = false,
+          reasonCode = "TEST_TUN_DATAPATH_NOT_READY",
+          summary = "Saved — not enforced. $reason (setPreferTestNetworks was not modified).",
+          lastCheckedAtMs = System.currentTimeMillis(),
+        )
+      _status.value = unavailable
+      return BackendActivationResult(
+        ok = false,
+        status = unavailable,
+        errorCode = "TEST_TUN_DATAPATH_NOT_READY",
+        errorMessage = unavailable.summary,
+      )
+    }
+
     // Record rollback journal BEFORE toggling setPreferTestNetworks
     platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
-    val preferRes = platformBridge.setPreferTestNetworks(true)
+    val preferRes = runCatching { platformBridge.setPreferTestNetworks(true) }.getOrElse { Result.failure(it) }
     if (preferRes.isFailure) {
       val err = preferRes.exceptionOrNull()?.message ?: "setPreferTestNetworks failed"
-      runCatching { platformBridge.setPreferTestNetworks(false) }
-      platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+      val rolledBackClean = rollbackRes.isSuccess
+      if (rolledBackClean) {
+        platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+      } else {
+        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+      }
       val failed =
         DomainEnforcementStatus(
           configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
           effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
           state = DomainEnforcementState.DEGRADED,
           active = false,
-          reasonCode = "PREFER_TEST_NETWORKS_FAILED",
-          summary = "Failed to set preferTestNetworks(true): $err. Rolled back safely.",
+          reasonCode = if (rolledBackClean) "PREFER_TEST_NETWORKS_FAILED" else "PREFER_TEST_NETWORKS_ROLLBACK_PENDING",
+          summary =
+            if (rolledBackClean) {
+              "Failed to set preferTestNetworks(true): $err. Rolled back safely."
+            } else {
+              "Failed to set preferTestNetworks(true): $err. Rollback pending (${rollbackRes.exceptionOrNull()?.message ?: "restore failed"})."
+            },
           lastCheckedAtMs = System.currentTimeMillis(),
         )
       _status.value = failed
-      return BackendActivationResult(ok = false, status = failed, errorCode = "PREFER_TEST_NETWORKS_FAILED", errorMessage = failed.summary)
+      return BackendActivationResult(
+        ok = false,
+        status = failed,
+        errorCode = if (rolledBackClean) "PREFER_TEST_NETWORKS_FAILED" else "ROLLBACK_PENDING",
+        errorMessage = failed.summary,
+      )
     }
 
     val datapathRes =
-      platformBridge.startTestTunDatapath(
-        dnsConfig = config,
-        filterEngine = filterEngine,
-      ) { allowed, reason, hostname, protocol, ruleId, clientMac ->
-        val inspected = inspectedCounter.incrementAndGet()
-        if (!allowed) blockedCounter.incrementAndGet()
-        else if (reason != DomainDropOrSkipReason.NONE) skippedCounter.incrementAndGet()
-        filterEngine.recordEventIfOptedIn(
-          ruleId = ruleId,
-          normalizedDomain = hostname,
-          scopeLabel = clientMac ?: "GLOBAL",
-          protocol = protocol,
-          outcome = if (allowed) reason.code else "REFUSED_${reason.code}",
-          engine = "TEST_TUN_SHIZZY_PORT",
-        )
-        _status.value =
-          _status.value.copy(
-            inspectedPackets = inspected,
-            blockedPackets = blockedCounter.get(),
-            skippedPackets = skippedCounter.get(),
-            lastReasonCode = reason.code,
+      runCatching {
+        platformBridge.startTestTunDatapath(
+          dnsConfig = config,
+          filterEngine = filterEngine,
+        ) { allowed, reason, hostname, protocol, ruleId, clientMac ->
+          val inspected = inspectedCounter.incrementAndGet()
+          if (!allowed) blockedCounter.incrementAndGet()
+          else if (reason != DomainDropOrSkipReason.NONE) skippedCounter.incrementAndGet()
+          filterEngine.recordEventIfOptedIn(
+            ruleId = ruleId,
+            normalizedDomain = hostname,
+            scopeLabel = clientMac ?: "GLOBAL",
+            protocol = protocol,
+            outcome = if (allowed) reason.code else "REFUSED_${reason.code}",
+            engine = "TEST_TUN_SHIZZY_PORT",
           )
-      }
+          _status.value =
+            _status.value.copy(
+              inspectedPackets = inspected,
+              blockedPackets = blockedCounter.get(),
+              skippedPackets = skippedCounter.get(),
+              lastReasonCode = reason.code,
+            )
+        }
+      }.getOrElse { Result.failure(it) }
 
     if (datapathRes.isFailure) {
-      // Automatic safe rollback
-      runCatching { platformBridge.stopTestTunDatapath() }
-      runCatching { platformBridge.setPreferTestNetworks(false) }
-      platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+      // Automatic safe rollback — keep rollback journal pending if restoration fails
+      val stopRes = runCatching { platformBridge.stopTestTunDatapath() }.getOrElse { Result.failure(it) }
+      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+      val rolledBackClean = stopRes.isSuccess && rollbackRes.isSuccess
+      if (rolledBackClean) {
+        platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+      } else {
+        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+      }
       val err = datapathRes.exceptionOrNull()?.message ?: "TUN startup failed"
       val rolledBack =
         DomainEnforcementStatus(
@@ -320,12 +377,22 @@ class TestTunDomainBackend(
           effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
           state = DomainEnforcementState.DEGRADED,
           active = false,
-          reasonCode = "TUN_START_FAILED_ROLLED_BACK",
-          summary = "Test TUN startup failed ($err); rolled back preferTestNetworks=false without modifying Pause Sharing.",
+          reasonCode = if (rolledBackClean) "TUN_START_FAILED_ROLLED_BACK" else "TUN_START_FAILED_ROLLBACK_PENDING",
+          summary =
+            if (rolledBackClean) {
+              "Test TUN startup failed ($err); rolled back preferTestNetworks=false without modifying Pause Sharing."
+            } else {
+              "Test TUN startup failed ($err); rollback pending because cleanup failed (stop=${stopRes.isSuccess}, restore=${rollbackRes.isSuccess})."
+            },
           lastCheckedAtMs = System.currentTimeMillis(),
         )
       _status.value = rolledBack
-      return BackendActivationResult(ok = false, status = rolledBack, errorCode = "TUN_START_FAILED", errorMessage = rolledBack.summary)
+      return BackendActivationResult(
+        ok = false,
+        status = rolledBack,
+        errorCode = if (rolledBackClean) "TUN_START_FAILED" else "ROLLBACK_PENDING",
+        errorMessage = rolledBack.summary,
+      )
     }
 
     val ifaceSummary = datapathRes.getOrDefault("testtun")
@@ -359,22 +426,26 @@ class TestTunDomainBackend(
   }
 
   override suspend fun stopAndRestore(): BackendRestoreResult {
-    val stopRes = runCatching { platformBridge.stopTestTunDatapath() }
-    val restorePrefRes = runCatching { platformBridge.setPreferTestNetworks(false) }
-    platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
-    val clean = stopRes.isSuccess && restorePrefRes.getOrNull()?.isSuccess != false
+    val stopRes = runCatching { platformBridge.stopTestTunDatapath() }.getOrElse { Result.failure(it) }
+    val restorePrefRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+    val clean = stopRes.isSuccess && restorePrefRes.isSuccess
+    if (clean) {
+      platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+    } else {
+      platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+    }
     val status =
       DomainEnforcementStatus(
         configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
         effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
-        state = DomainEnforcementState.NOT_ENFORCED,
+        state = if (clean) DomainEnforcementState.NOT_ENFORCED else DomainEnforcementState.DEGRADED,
         active = false,
-        reasonCode = if (clean) "STOPPED_AND_RESTORED" else "RESTORED_WITH_WARNINGS",
+        reasonCode = if (clean) "STOPPED_AND_RESTORED" else "RESTORE_PENDING",
         summary =
           if (clean) {
             "Test Network TUN stopped cleanly and setPreferTestNetworks(false) restored."
           } else {
-            "Stopped Test Network TUN; cleanup reported a warning while restoring default tethering preference."
+            "Rollback pending: cleanup failed (stop=${stopRes.isSuccess}, restore=${restorePrefRes.isSuccess})."
           },
         lastCheckedAtMs = System.currentTimeMillis(),
         inspectedPackets = inspectedCounter.get(),
@@ -570,8 +641,18 @@ class DomainEnforcementCoordinator(
           else -> configOnlyBackend
         }
       val res = backend.updateRules(rules)
-      _status.value = res.status
-      res
+      // Invalidate any prior client verification when rules change
+      val invalidated =
+        if (res.status.state == DomainEnforcementState.VERIFIED_FROM_CLIENT) {
+          res.status.copy(
+            state = if (res.status.active) DomainEnforcementState.APPLIED_TO_HOTSPOT else DomainEnforcementState.SAVED,
+            testedClientLabel = null,
+          )
+        } else {
+          res.status.copy(testedClientLabel = null)
+        }
+      _status.value = invalidated
+      res.copy(status = invalidated)
     }
 
   suspend fun stopAndRestore(): BackendRestoreResult =
@@ -595,6 +676,17 @@ class DomainEnforcementCoordinator(
           state = DomainEnforcementState.VERIFIED_FROM_CLIENT,
           testedClientLabel = clientLabel,
           lastCheckedAtMs = checkedAtMs,
+        )
+    }
+  }
+
+  fun invalidateClientVerification() {
+    val cur = _status.value
+    if (cur.testedClientLabel != null || cur.state == DomainEnforcementState.VERIFIED_FROM_CLIENT) {
+      _status.value =
+        cur.copy(
+          state = if (cur.active) DomainEnforcementState.APPLIED_TO_HOTSPOT else cur.state,
+          testedClientLabel = null,
         )
     }
   }

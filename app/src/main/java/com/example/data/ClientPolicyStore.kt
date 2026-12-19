@@ -126,6 +126,14 @@ class ClientPolicyStore(private val context: Context) {
           record.policyMode == ClientPolicyMode.DEFAULT -> ClientPolicyMode.DEFAULT
           else -> ClientPolicyMode.ALLOW
         }
+      val normalizedPendingAction =
+        when {
+          decision.isPaused && record.pendingNativeAction == "RESUME" -> null
+          !decision.isPaused && record.pendingNativeAction == "PAUSE" -> null
+          record.pendingNativeAction == "PAUSE" || record.pendingNativeAction == "RESUME" -> record.pendingNativeAction
+          else -> null
+        }
+      val clearPending = normalizedPendingAction == null
       return record.copy(
         pauseReasons = reasons,
         desiredSharing = decision.desiredSharing,
@@ -135,6 +143,13 @@ class ClientPolicyStore(private val context: Context) {
         desiredReason = desiredReason,
         offlineResumePending = if (decision.isPaused) false else record.offlineResumePending,
         activeScheduleIds = if (PauseReason.SCHEDULE in reasons) record.activeScheduleIds else emptyList(),
+        pendingNativeAction = normalizedPendingAction,
+        pendingActionVersion = if (clearPending) record.pendingActionVersion else record.pendingActionVersion,
+        pendingActionOpId = if (clearPending) null else record.pendingActionOpId,
+        pendingActionAttempts = if (clearPending) 0 else record.pendingActionAttempts,
+        pendingActionNextRetryAtMs = if (clearPending) null else record.pendingActionNextRetryAtMs,
+        pendingActionHalted = if (clearPending) false else record.pendingActionHalted,
+        pendingActionReason = if (clearPending) null else record.pendingActionReason,
       )
     }
 
@@ -292,7 +307,23 @@ class ClientPolicyStore(private val context: Context) {
           policyVersion = nextVersion,
           updatedAtMs = nowMs,
           offlineResumePending = !pause && allowRemaining && pendingOfflineVerification,
-          lastResumeAttemptMs = if (!pause && allowRemaining) nowMs else base.lastResumeAttemptMs,
+          pendingNativeAction =
+            when {
+              pause -> "PAUSE"
+              allowRemaining -> "RESUME"
+              else -> null
+            },
+          pendingActionVersion = nextVersion,
+          pendingActionOpId = null,
+          pendingActionAttempts = 0,
+          pendingActionNextRetryAtMs = null,
+          pendingActionHalted = false,
+          pendingActionReason =
+            when {
+              pause -> reason
+              allowRemaining -> reason
+              else -> null
+            },
         )
       return syncDerivedFlags(
         tentative,
@@ -307,6 +338,10 @@ class ClientPolicyStore(private val context: Context) {
     /**
      * Applies Access Schedule evaluation atomically without disturbing MANUAL_PAUSE,
      * DATA_QUOTA_EXHAUSTED, TIME_LIMIT_EXPIRED, ADMIN_HOLD, quota counters, or credits.
+     *
+     * v0.14 fix: Always queues a durable pending native RESUME when a schedule pause ends
+     * and no other hold remains (both online and offline), and NEVER records a resume attempt
+     * timestamp until the native bridge is actually invoked.
      */
     fun applyScheduleEvaluation(
       existing: ClientPolicyRecord?,
@@ -332,33 +367,122 @@ class ClientPolicyStore(private val context: Context) {
         (wasSchedulePaused != scheduleActive) ||
           (scheduleActive && base.activeScheduleIds != cleanIds)
       val allowNow = currentReasons.isEmpty()
-      val scheduleEndedToAllowOffline = wasSchedulePaused && !scheduleActive && allowNow && !isCurrentlyAssociated
+      val scheduleStarted = !wasSchedulePaused && scheduleActive
+      val scheduleEndedToAllow = wasSchedulePaused && !scheduleActive && allowNow
+      val scheduleEndedHeld = wasSchedulePaused && !scheduleActive && !allowNow
+      val nextVersion =
+        if (transitionChanged) base.policyVersion.coerceAtLeast(0L) + 1L
+        else base.policyVersion
+
+      val nextPendingAction =
+        when {
+          scheduleStarted -> "PAUSE"
+          scheduleEndedToAllow -> "RESUME"
+          scheduleEndedHeld -> if (base.pendingNativeAction == "PAUSE") "PAUSE" else null
+          else -> base.pendingNativeAction
+        }
+      val pendingReset = scheduleStarted || scheduleEndedToAllow || scheduleEndedHeld
 
       val tentative =
         base.copy(
           label = label.ifBlank { base.label },
           pauseReasons = currentReasons,
           activeScheduleIds = cleanIds,
-          policyVersion =
-            if (transitionChanged) base.policyVersion.coerceAtLeast(0L) + 1L
-            else base.policyVersion,
+          policyVersion = nextVersion,
           updatedAtMs = if (transitionChanged) nowMs else base.updatedAtMs,
           offlineResumePending =
             when {
               !allowNow -> false
-              scheduleEndedToAllowOffline -> true
+              scheduleEndedToAllow -> true
               else -> base.offlineResumePending
             },
-          lastResumeAttemptMs = if (wasSchedulePaused && !scheduleActive && allowNow) nowMs else base.lastResumeAttemptMs,
+          pendingNativeAction = nextPendingAction,
+          pendingActionVersion = if (pendingReset) nextVersion else base.pendingActionVersion,
+          pendingActionOpId = if (pendingReset) null else base.pendingActionOpId,
+          pendingActionAttempts = if (pendingReset) 0 else base.pendingActionAttempts,
+          pendingActionNextRetryAtMs = if (pendingReset) null else base.pendingActionNextRetryAtMs,
+          pendingActionHalted = if (pendingReset) false else base.pendingActionHalted,
+          pendingActionReason =
+            when {
+              scheduleStarted -> "schedule_started"
+              scheduleEndedToAllow -> "schedule_ended"
+              scheduleEndedHeld -> null
+              else -> base.pendingActionReason
+            },
         )
       return syncDerivedFlags(
         tentative,
         preferredReason =
           when {
-            wasSchedulePaused && !scheduleActive && allowNow -> "schedule_ended"
-            !wasSchedulePaused && scheduleActive -> "schedule_pause"
+            scheduleEndedToAllow -> "schedule_ended"
+            scheduleStarted -> "schedule_pause"
             else -> null
           },
+        respectEmptyPauseReasons = true,
+      )
+    }
+
+    fun queuePendingNativeAction(
+      record: ClientPolicyRecord,
+      action: String,
+      reason: String,
+      opId: String? = null,
+      markOfflineResumePending: Boolean = action == "RESUME",
+    ): ClientPolicyRecord {
+      val normAction = action.uppercase()
+      val nextActionVersion = maxOf(record.pendingActionVersion + 1L, record.policyVersion)
+      return syncDerivedFlags(
+        record.copy(
+          offlineResumePending = if (normAction == "RESUME" && markOfflineResumePending) true else record.offlineResumePending,
+          pendingNativeAction = normAction,
+          pendingActionVersion = nextActionVersion,
+          pendingActionOpId = opId,
+          pendingActionAttempts = 0,
+          pendingActionNextRetryAtMs = null,
+          pendingActionHalted = false,
+          pendingActionReason = reason,
+        ),
+        respectEmptyPauseReasons = true,
+      )
+    }
+
+    fun recordPendingActionAttempt(
+      record: ClientPolicyRecord,
+      attemptMs: Long,
+      nextRetryAtMs: Long?,
+      halted: Boolean,
+      opId: String? = record.pendingActionOpId,
+    ): ClientPolicyRecord =
+      syncDerivedFlags(
+        record.copy(
+          pendingActionOpId = opId,
+          pendingActionAttempts = record.pendingActionAttempts + 1,
+          pendingActionNextRetryAtMs = if (halted) null else nextRetryAtMs,
+          pendingActionHalted = halted,
+          lastResumeAttemptMs = if (record.pendingNativeAction == "RESUME") attemptMs else record.lastResumeAttemptMs,
+        ),
+        respectEmptyPauseReasons = true,
+      )
+
+    fun clearPendingNativeAction(
+      record: ClientPolicyRecord,
+      confirmedAction: String? = null,
+      attemptMs: Long? = null,
+    ): ClientPolicyRecord {
+      val shouldClear =
+        confirmedAction == null || record.pendingNativeAction == null || record.pendingNativeAction == confirmedAction
+      if (!shouldClear) return record
+      return syncDerivedFlags(
+        record.copy(
+          offlineResumePending = if (confirmedAction == "RESUME" || confirmedAction == null) false else record.offlineResumePending,
+          pendingNativeAction = null,
+          pendingActionOpId = null,
+          pendingActionAttempts = 0,
+          pendingActionNextRetryAtMs = null,
+          pendingActionHalted = false,
+          pendingActionReason = null,
+          lastResumeAttemptMs = if (confirmedAction == "RESUME" && attemptMs != null) attemptMs else record.lastResumeAttemptMs,
+        ),
         respectEmptyPauseReasons = true,
       )
     }
@@ -372,6 +496,29 @@ class ClientPolicyStore(private val context: Context) {
         record.copy(
           offlineResumePending = !confirmedActive && record.effectivePauseReasons.isEmpty(),
           lastResumeAttemptMs = attemptMs,
+          pendingNativeAction =
+            when {
+              confirmedActive && record.pendingNativeAction == "RESUME" -> null
+              !confirmedActive && record.effectivePauseReasons.isEmpty() -> "RESUME"
+              else -> record.pendingNativeAction
+            },
+          pendingActionVersion =
+            if (!confirmedActive && record.effectivePauseReasons.isEmpty() && record.pendingActionVersion == 0L) {
+              record.policyVersion
+            } else {
+              record.pendingActionVersion
+            },
+          pendingActionOpId = if (confirmedActive && record.pendingNativeAction == "RESUME") null else record.pendingActionOpId,
+          pendingActionAttempts = if (confirmedActive && record.pendingNativeAction == "RESUME") 0 else record.pendingActionAttempts,
+          pendingActionNextRetryAtMs = if (confirmedActive && record.pendingNativeAction == "RESUME") null else record.pendingActionNextRetryAtMs,
+          pendingActionHalted = if (confirmedActive && record.pendingNativeAction == "RESUME") false else record.pendingActionHalted,
+          pendingActionReason =
+            when {
+              confirmedActive && record.pendingNativeAction == "RESUME" -> null
+              !confirmedActive && record.effectivePauseReasons.isEmpty() && record.pendingActionReason.isNullOrBlank() ->
+                "resume_unconfirmed"
+              else -> record.pendingActionReason
+            },
         ),
         respectEmptyPauseReasons = true,
       )
@@ -674,6 +821,16 @@ class ClientPolicyStore(private val context: Context) {
           }
         }
 
+        val parsedOfflinePending = item.optBoolean("offlineResumePending", false)
+        val rawPendingAction =
+          item.optString("pendingNativeAction", "").takeIf { it == "PAUSE" || it == "RESUME" }
+        val migratedPendingAction =
+          rawPendingAction
+            ?: if (parsedOfflinePending && parsedPauseReasons.isEmpty() && sharing == SharingAuthState.ACTIVE) {
+              "RESUME"
+            } else {
+              null
+            }
         val rawRecord =
           ClientPolicyRecord(
             mac = norm,
@@ -700,9 +857,20 @@ class ClientPolicyStore(private val context: Context) {
             pauseReasons = parsedPauseReasons,
             lastCounterSource = item.optString("lastCounterSource", "").takeIf { it.isNotBlank() && it != "null" },
             discontinuityCount = item.optInt("discontinuityCount", 0).coerceAtLeast(0),
-            offlineResumePending = item.optBoolean("offlineResumePending", false),
+            offlineResumePending = parsedOfflinePending,
             lastResumeAttemptMs = if (item.isNull("lastResumeAttemptMs")) null else item.optLong("lastResumeAttemptMs"),
             activeScheduleIds = activeScheduleIds,
+            pendingNativeAction = migratedPendingAction,
+            pendingActionVersion =
+              item.optLong("pendingActionVersion", if (migratedPendingAction != null) version else 0L).coerceAtLeast(0L),
+            pendingActionOpId = item.optString("pendingActionOpId", "").takeIf { it.isNotBlank() && it != "null" },
+            pendingActionAttempts = item.optInt("pendingActionAttempts", 0).coerceAtLeast(0),
+            pendingActionNextRetryAtMs =
+              if (item.isNull("pendingActionNextRetryAtMs")) null else item.optLong("pendingActionNextRetryAtMs"),
+            pendingActionHalted = item.optBoolean("pendingActionHalted", false),
+            pendingActionReason =
+              item.optString("pendingActionReason", "").takeIf { it.isNotBlank() && it != "null" }
+                ?: if (rawPendingAction == null && migratedPendingAction == "RESUME") "legacy_offline_resume_pending" else null,
           )
         map[norm] = syncDerivedFlags(rawRecord, respectEmptyPauseReasons = reasonsArr != null)
       }
@@ -742,7 +910,14 @@ class ClientPolicyStore(private val context: Context) {
             .put("discontinuityCount", rec.discontinuityCount)
             .put("offlineResumePending", rec.offlineResumePending)
             .put("lastResumeAttemptMs", rec.lastResumeAttemptMs ?: JSONObject.NULL)
-            .put("activeScheduleIds", JSONArray(rec.activeScheduleIds)),
+            .put("activeScheduleIds", JSONArray(rec.activeScheduleIds))
+            .put("pendingNativeAction", rec.pendingNativeAction ?: JSONObject.NULL)
+            .put("pendingActionVersion", rec.pendingActionVersion)
+            .put("pendingActionOpId", rec.pendingActionOpId ?: JSONObject.NULL)
+            .put("pendingActionAttempts", rec.pendingActionAttempts)
+            .put("pendingActionNextRetryAtMs", rec.pendingActionNextRetryAtMs ?: JSONObject.NULL)
+            .put("pendingActionHalted", rec.pendingActionHalted)
+            .put("pendingActionReason", rec.pendingActionReason ?: JSONObject.NULL),
         )
       }
       return root.toString()

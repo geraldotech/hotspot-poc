@@ -27,6 +27,14 @@ data class VerificationOutcome(
   val summary: String,
 )
 
+data class ReadbackSample(
+  val elapsedMs: Long,
+  val observedAtMs: Long,
+  val associated: Boolean,
+  val platformPaused: Boolean?,
+  val totalBytes: Long?,
+)
+
 data class PauseVerificationOutcome(
   val finalState: PauseObservedState,
   val operationStatus: OperationStatus,
@@ -41,11 +49,15 @@ data class PauseVerificationOutcome(
   val trafficStallObservedAtMs: Long?,
   val observedAtMs: Long = System.currentTimeMillis(),
   val summary: String,
+  val samples: List<ReadbackSample> = emptyList(),
 )
 
 class VerificationMonitor(
-  private val observationWindowMs: Long = 10_000L,
+  private val observationWindowMs: Long = 5_000L,
   private val pollIntervalMs: Long = 500L,
+  private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+  private val delayFn: suspend (Long) -> Unit = { ms -> if (ms > 0L) delay(ms) },
+  private val readbackScheduleMs: List<Long> = listOf(0L, 500L, 1_000L, 2_000L, 5_000L),
 ) {
 
   suspend fun verifyBlock(
@@ -207,10 +219,18 @@ class VerificationMonitor(
     pollSnapshot: suspend () -> ObservationSnapshot,
   ): PauseVerificationOutcome {
     val normalizedTarget = targetMac.lowercase()
-    val steps = (observationWindowMs / pollIntervalMs).toInt().coerceAtLeast(1).coerceAtMost(8)
+    val startMonoMs = monotonicClockMs()
+    val deadlineMonoMs = startMonoMs + observationWindowMs.coerceAtLeast(0L)
+    val effectiveOffsets =
+      readbackScheduleMs
+        .filter { it >= 0L && it <= observationWindowMs.coerceAtLeast(0L) }
+        .distinct()
+        .sorted()
+        .ifEmpty { listOf(0L) }
 
+    val samples = mutableListOf<ReadbackSample>()
     var lastSnapshot = pollSnapshot()
-    val initialBytes = lastSnapshot.totalBytesByMac[normalizedTarget]
+    var initialBytes = lastSnapshot.totalBytesByMac[normalizedTarget]
     var prevBytes = initialBytes
     var hotspotContinuous = lastSnapshot.hotspotState == HotspotRuntimeState.RUNNING
     var wifiContinuous = lastSnapshot.associatedMacs.contains(normalizedTarget)
@@ -218,28 +238,52 @@ class VerificationMonitor(
       if (pause && lastSnapshot.platformPausedByMac[normalizedTarget] == true) lastSnapshot.observedAtMs else null
     var trafficStallObservedAtMs: Long? = null
 
-    for (step in 1..steps) {
-      delay(pollIntervalMs)
-      lastSnapshot = pollSnapshot()
-      if (lastSnapshot.hotspotState != HotspotRuntimeState.RUNNING) {
-        hotspotContinuous = false
-      }
-      if (!lastSnapshot.associatedMacs.contains(normalizedTarget)) {
-        wifiContinuous = false
-      }
-      val pausedNow = lastSnapshot.platformPausedByMac[normalizedTarget]
+    fun recordSample(snap: ObservationSnapshot) {
+      val pausedNow = snap.platformPausedByMac[normalizedTarget]
+      val assocNow = snap.associatedMacs.contains(normalizedTarget)
+      val bytesNow = snap.totalBytesByMac[normalizedTarget]
+      samples.add(
+        ReadbackSample(
+          elapsedMs = (monotonicClockMs() - startMonoMs).coerceAtLeast(0L),
+          observedAtMs = snap.observedAtMs,
+          associated = assocNow,
+          platformPaused = pausedNow,
+          totalBytes = bytesNow,
+        )
+      )
+      if (snap.hotspotState != HotspotRuntimeState.RUNNING) hotspotContinuous = false
+      if (!assocNow) wifiContinuous = false
       if (pause && pausedNow == true && nativePausedObservedAtMs == null) {
-        nativePausedObservedAtMs = lastSnapshot.observedAtMs
+        nativePausedObservedAtMs = snap.observedAtMs
       }
-      val bytesNow = lastSnapshot.totalBytesByMac[normalizedTarget]
-      if (pause && bytesNow != null && prevBytes != null) {
-        if (bytesNow == prevBytes && trafficStallObservedAtMs == null) {
-          trafficStallObservedAtMs = lastSnapshot.observedAtMs
-        } else if (bytesNow > prevBytes) {
+      if (initialBytes == null && bytesNow != null) initialBytes = bytesNow
+      val previousBytes = prevBytes
+      if (pause && bytesNow != null && previousBytes != null) {
+        if (bytesNow == previousBytes && trafficStallObservedAtMs == null) {
+          trafficStallObservedAtMs = snap.observedAtMs
+        } else if (bytesNow > previousBytes) {
           trafficStallObservedAtMs = null
         }
       }
       prevBytes = bytesNow
+    }
+
+    recordSample(lastSnapshot)
+
+    // Stop early once trusted native readback confirms the desired state; otherwise follow
+    // the monotonic deadline backoff schedule (0, 0.5, 1, 2, 5s).
+    var confirmedNow = lastSnapshot.platformPausedByMac[normalizedTarget] == pause
+    for (offsetMs in effectiveOffsets) {
+      if (offsetMs == 0L) continue
+      if (confirmedNow) break
+      val nowMono = monotonicClockMs()
+      if (nowMono >= deadlineMonoMs) break
+      val targetMono = (startMonoMs + offsetMs).coerceAtMost(deadlineMonoMs)
+      val waitMs = (targetMono - nowMono).coerceAtLeast(0L)
+      if (waitMs > 0L) delayFn(waitMs)
+      lastSnapshot = pollSnapshot()
+      recordSample(lastSnapshot)
+      confirmedNow = lastSnapshot.platformPausedByMac[normalizedTarget] == pause
     }
 
     val finalBytes = lastSnapshot.totalBytesByMac[normalizedTarget]
@@ -287,6 +331,7 @@ class VerificationMonitor(
             } else {
               "Platform readback confirmed PAUSED for $normalizedTarget while client Wi-Fi association is offline."
             },
+          samples = samples,
         )
       // Case 2: Native readback explicitly confirms ACTIVE after resume.
       !pause && platformPaused == false ->
@@ -309,6 +354,7 @@ class VerificationMonitor(
             } else {
               "Platform readback confirmed Sharing Active for $normalizedTarget (client currently offline)."
             },
+          samples = samples,
         )
       // Case 3: Client is offline/disconnected and native readback did not confirm the desired state.
       !isCurrentlyAssociated || !wifiContinuous ->
@@ -331,6 +377,7 @@ class VerificationMonitor(
             } else {
               "Allowed intent persisted and Resume Sharing invoked while $normalizedTarget is offline (platformPaused=$platformPaused); waiting for client reconnect to confirm access."
             },
+          samples = samples,
         )
       // Case 4: Client stayed connected on Wi-Fi, yet platform readback explicitly contradicts requested state.
       pause && platformPaused == false ->
@@ -349,6 +396,7 @@ class VerificationMonitor(
           observedAtMs = lastSnapshot.observedAtMs,
           summary =
             "Policy saved and API invoked, but platform readback for connected client $normalizedTarget still reports paused=false (contradiction).",
+          samples = samples,
         )
       !pause && platformPaused == true ->
         PauseVerificationOutcome(
@@ -366,6 +414,7 @@ class VerificationMonitor(
           observedAtMs = lastSnapshot.observedAtMs,
           summary =
             "Desired ALLOW saved and Resume invoked, but platform readback for $normalizedTarget still reports paused=true; check Samsung Hotspot UI.",
+          samples = samples,
         )
       // Case 5: Client stayed connected on Wi-Fi and platform getter is unavailable / null.
       else ->
@@ -385,6 +434,7 @@ class VerificationMonitor(
           summary =
             "API call applied and $normalizedTarget stayed Wi-Fi connected (hotspot intact=$hotspotContinuous), " +
               "telemetry paused=$platformPaused (expected=$pause, byteDelta=${bytesDelta ?: "?"} B); verification deferred.",
+          samples = samples,
         )
     }
   }

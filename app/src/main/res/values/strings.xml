@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Hotspot POC</string>
     <string name="header_title">Galaxy Hotspot Manager</string>
-    <string name="header_subtitle">One UI 6.1 · Shizuku + Web UI &amp; REST v1 (v0.13)</string>
+    <string name="header_subtitle">One UI 6.1 · Shizuku + Web UI &amp; REST v1 (v0.14)</string>
     <string name="cd_refresh_probe">Refresh hotspot state</string>
     <string name="cd_copy_report">Copy diagnostic report</string>
     <string name="cd_edit_label">Rename device</string>

@@ -424,17 +424,40 @@ internal object DnsDomainRestHandler {
       }
     val hostname = obj.optString("hostname", "example.com").take(253)
     val testRes = backend.runDnsTest(target = target, hostname = hostname)
-    return HttpResponseData(
-      statusCode = if (testRes.ok) 200 else 200, // Test outcome carried in payload.result.ok
-      statusText = "OK",
-      jsonBody =
+    val statusCode =
+      when {
+        testRes.ok -> 200
+        testRes.errorMessage?.contains("Validation", ignoreCase = true) == true ||
+          testRes.errorMessage?.contains("Invalid", ignoreCase = true) == true -> 422
+        target == DnsTestTarget.HOTSPOT_CLIENT_DNS -> 409
+        else -> 502
+      }
+    val statusText =
+      when (statusCode) {
+        200 -> "OK"
+        422 -> "Unprocessable Entity"
+        409 -> "Conflict"
+        else -> "Bad Gateway"
+      }
+    val payload =
+      JSONObject()
+        .put("ok", testRes.ok)
+        .put("request_id", requestId)
+        .put("timestamp_ms", nowMs)
+        .put("result", dnsTestToJson(testRes))
+        .put("enforcement_status", enforcementStatusToJson(backend.getDnsDomainState().enforcementStatus))
+    if (!testRes.ok) {
+      payload.put(
+        "error",
         JSONObject()
-          .put("ok", true)
-          .put("request_id", requestId)
-          .put("timestamp_ms", nowMs)
-          .put("result", dnsTestToJson(testRes))
-          .put("enforcement_status", enforcementStatusToJson(backend.getDnsDomainState().enforcementStatus))
-          .toString(),
+          .put("code", if (target == DnsTestTarget.HOTSPOT_CLIENT_DNS) "CLIENT_DNS_UNVERIFIED" else "DNS_TEST_FAILED")
+          .put("message", testRes.errorMessage ?: testRes.scopeNote),
+      )
+    }
+    return HttpResponseData(
+      statusCode = statusCode,
+      statusText = statusText,
+      jsonBody = payload.toString(),
       authenticated = true,
     )
   }

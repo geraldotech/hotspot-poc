@@ -69,6 +69,7 @@ data class ScheduleMutationResult(
   val clientMac: String,
   val summary: ClientScheduleSummary,
   val policyResult: PolicyMutationResult? = null,
+  val scheduleSaved: Boolean = true,
 )
 
 /**
@@ -149,18 +150,19 @@ object PolicyReconcileLogic {
     val decision = resolveEffectiveAccessDecision(policy)
     val activeTracker =
       if (tracker != null && tracker.policyVersion == policy.policyVersion) tracker else null
-    if (activeTracker?.halted == true) {
+    if (activeTracker?.halted == true || policy.pendingActionHalted) {
       return ReconcileDecision.Skip
     }
     val attemptsSoFar = activeTracker?.attempts ?: 0
+    val pendingResume = policy.offlineResumePending || policy.pendingNativeAction == "RESUME"
 
     if (!decision.isPaused) {
       // Only attempt background native resume when client is back online (associated)
-      // and either native telemetry still shows paused OR an offline resume verification is pending
+      // and either native telemetry still shows paused OR an app-owned resume is pending
       // with unreadable native state. If liveIsPaused == false, native is already active.
       val needsResumeCheck =
         isCurrentlyAssociated &&
-          (liveIsPaused == true || (liveIsPaused == null && policy.offlineResumePending))
+          (liveIsPaused == true || (liveIsPaused == null && pendingResume))
       if (!needsResumeCheck) {
         return ReconcileDecision.Skip
       }
@@ -172,6 +174,8 @@ object PolicyReconcileLogic {
         if (nowMs - activeTracker.lastAttemptMs < requiredDelay) {
           return ReconcileDecision.Skip
         }
+      } else if (policy.pendingActionNextRetryAtMs != null && nowMs < policy.pendingActionNextRetryAtMs) {
+        return ReconcileDecision.Skip
       }
       return ReconcileDecision.AttemptAutoResume(
         nextTracker =
