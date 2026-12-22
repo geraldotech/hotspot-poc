@@ -406,46 +406,43 @@ private fun ClientCardItem(
         }
       }
 
-      // Single Contextual Primary Action: Pause / Resume / Retry Release / Allow Reconnect (disabled while in-flight)
-      val isInFlightUi = client.operationalStatus.isInFlightRequest
-      val isAllowStillPaused =
-        !isInFlightUi &&
-          client.desiredSharing == SharingAuthState.ACTIVE &&
-          client.pauseState == PauseObservedState.PAUSED_VERIFIED
-      val isAllowUnconfirmed =
-        !isInFlightUi &&
-          client.desiredSharing == SharingAuthState.ACTIVE &&
-          !isAllowStillPaused &&
-          (client.offlineResumePending || client.pendingNativeAction == "RESUME") &&
-          client.pauseState != PauseObservedState.SHARING_ACTIVE
+      // Single Contextual Primary Action driven by shared ClientAccessReducer
+      val pres = com.example.policy.ClientAccessReducer.fromClient(client, canInvokePause = canInvokePause)
+      val isInFlightUi = pres.operationInFlight
       val isPausedUi =
-        isAllowStillPaused ||
-          client.operationalStatus.isPausedDisplay ||
-          client.pauseState == PauseObservedState.PAUSED_VERIFIED ||
-          (!isInFlightUi && client.desiredSharing == SharingAuthState.PAUSED)
+        client.desiredSharing == SharingAuthState.PAUSED ||
+          activeReasons.isNotEmpty() ||
+          pres.releaseState == "STILL_PAUSED"
       val canInvokeOfflineOrOnline =
         canInvokePause || !client.isCurrentlyAssociated
 
-      if (isAllowStillPaused) {
+      if (pres.showReleaseWarningBanner && !pres.warningBannerText.isNullOrBlank()) {
         Text(
-          text = "Still paused on Samsung — desired access is Allow.",
+          text = pres.warningBannerText,
           style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.error,
-          modifier = Modifier.testTag("mismatch_still_paused_${client.associationMac}"),
-        )
-      } else if (isAllowUnconfirmed) {
-        Text(
-          text = "Release unconfirmed — awaiting native confirmation.",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.tertiary,
-          modifier = Modifier.testTag("mismatch_release_unconfirmed_${client.associationMac}"),
+          color =
+            if (pres.statusTone == "err") MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.tertiary,
+          modifier =
+            Modifier.testTag(
+              if (pres.releaseState == "STILL_PAUSED") "mismatch_still_paused_${client.associationMac}"
+              else "mismatch_release_unconfirmed_${client.associationMac}"
+            ),
         )
       }
 
-      if (isPausedUi) {
+      if (isInFlightUi) {
+        Button(
+          onClick = {},
+          enabled = false,
+          modifier = Modifier.fillMaxWidth().testTag("pause_client_${client.associationMac}"),
+        ) {
+          Text(text = pres.actionLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+      } else if (isPausedUi) {
         Button(
           onClick = { if (!client.isCurrentlyAssociated) onAllowReconnect() else onResume() },
-          enabled = canInvokeOfflineOrOnline && !isInFlightUi,
+          enabled = canInvokeOfflineOrOnline && !pres.actionDisabled,
           modifier = Modifier.fillMaxWidth().testTag("resume_client_${client.associationMac}"),
         ) {
           Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -453,8 +450,7 @@ private fun ClientCardItem(
           Text(
             text =
               when {
-                isInFlightUi -> "Resuming..."
-                isAllowStillPaused -> "Retry release"
+                pres.releaseState == "STILL_PAUSED" -> "Retry release"
                 !client.isCurrentlyAssociated -> "Allow Reconnect"
                 else -> stringResource(R.string.action_resume_sharing)
               },
@@ -463,16 +459,18 @@ private fun ClientCardItem(
           )
         }
       } else {
-        if (isAllowUnconfirmed) {
+        if (pres.retryReleaseAllowed || pres.secondaryRecoveryLabel != null) {
           OutlinedButton(
             onClick = { if (!client.isCurrentlyAssociated) onAllowReconnect() else onResume() },
-            enabled = canInvokeOfflineOrOnline,
+            enabled = canInvokeOfflineOrOnline && !isInFlightUi,
             modifier = Modifier.fillMaxWidth().testTag("allow_reconnect_${client.associationMac}"),
           ) {
             Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(6.dp))
             Text(
-              text = if (!client.isCurrentlyAssociated) "Retry Reconnect Release" else "Retry release",
+              text =
+                pres.secondaryRecoveryLabel
+                  ?: if (!client.isCurrentlyAssociated) "Retry Reconnect Release" else "Retry release",
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
@@ -480,7 +478,7 @@ private fun ClientCardItem(
         }
         Button(
           onClick = onPause,
-          enabled = canInvokeOfflineOrOnline && !isInFlightUi,
+          enabled = canInvokeOfflineOrOnline && !isInFlightUi && !pres.actionDisabled,
           colors =
             ButtonDefaults.buttonColors(
               containerColor = MaterialTheme.colorScheme.tertiary,
@@ -491,14 +489,7 @@ private fun ClientCardItem(
           Icon(Icons.Filled.PauseCircle, contentDescription = null, modifier = Modifier.size(16.dp))
           Spacer(Modifier.width(6.dp))
           Text(
-            text =
-              when {
-                client.operationalStatus == ClientOperationalStatus.PAUSE_REQUESTED ||
-                  client.operationalStatus == ClientOperationalStatus.APPLYING_PAUSE -> "Pausing..."
-                client.operationalStatus == ClientOperationalStatus.RESUME_REQUESTED ||
-                  client.operationalStatus == ClientOperationalStatus.APPLYING_RESUME -> "Resuming..."
-                else -> stringResource(R.string.action_pause_sharing)
-              },
+            text = stringResource(R.string.action_pause_sharing),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )

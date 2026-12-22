@@ -315,9 +315,58 @@ internal object RestApiJsonMapper {
           .put("pending_pairings_count", state.restServer.pendingPairings.size)
           .put(
             "uptime_ms",
-            state.restServer.startedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L,
+            state.restServer.startedAtElapsedMs?.let {
+              val el = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrNull()
+              if (el != null) (el - it).coerceAtLeast(0L) else null
+            } ?: state.restServer.startedAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: 0L,
+          )
+          .put(
+            "api_today",
+            JSONObject()
+              .put("day_key", state.restServer.apiDayStats.dayKey)
+              .put("timezone", state.restServer.apiDayStats.timezoneId)
+              .put("requests", state.restServer.apiDayStats.requestsToday)
+              .put("errors_4xx", state.restServer.apiDayStats.errors4xxToday)
+              .put("errors_5xx", state.restServer.apiDayStats.errors5xxToday)
+              .put("partial_coverage", state.restServer.apiDayStats.partialCoverage),
+          )
+          .put("total_requests", state.restServer.totalRequests)
+          .put("auth_failures", state.restServer.authFailures)
+          .put("rate_limited_count", state.restServer.rateLimitedCount),
+      )
+      .put("hotspot_uptime_ms", state.hotspotUptimeMs ?: JSONObject.NULL)
+      .put("hotspot_uptime_provenance", state.hotspotUptimeProvenance)
+      .put("hotspot_uptime_stale", state.hotspotUptimeStale)
+      .put("last_snapshot_at_ms", state.lastSnapshotAtMs ?: JSONObject.NULL)
+      .put("last_snapshot_age_ms", state.lastSnapshotAtMs?.let { (nowMs - it).coerceAtLeast(0L) } ?: JSONObject.NULL)
+      .put(
+        "connectivity",
+        JSONObject()
+          .put("upstream_mode", state.upstreamMode.name)
+          .put("upstream_label", state.upstreamMode.label)
+          .put("last_upstream_change_from", state.lastUpstreamChangeFrom ?: JSONObject.NULL)
+          .put("last_upstream_change_to", state.lastUpstreamChangeTo ?: JSONObject.NULL)
+          .put("last_upstream_change_at_ms", state.lastUpstreamChangeAtMs ?: JSONObject.NULL)
+          .put("downstream_interface", state.restServer.hotspotInterfaceName ?: JSONObject.NULL)
+          .put("connected_clients", state.clients.count { it.isCurrentlyAssociated })
+          .put("max_clients", state.softApConfig.maxClients ?: JSONObject.NULL)
+          .put("band_summary", state.softApConfig.bandSummary)
+          .put("tailscale_status", state.restServer.tailscaleStatusNote)
+          .put("tailscale_ip", state.restServer.tailscaleIp ?: JSONObject.NULL)
+          .put(
+            "live_traffic",
+            JSONObject()
+              .put("rx_bytes_per_sec", state.liveTrafficRate.rxBytesPerSec ?: JSONObject.NULL)
+              .put("tx_bytes_per_sec", state.liveTrafficRate.txBytesPerSec ?: JSONObject.NULL)
+              .put("total_bytes_per_sec", state.liveTrafficRate.totalBytesPerSec ?: JSONObject.NULL)
+              .put("direction_label", state.liveTrafficRate.directionLabel)
+              .put("status", state.liveTrafficRate.status)
+              .put("source", state.liveTrafficRate.source ?: JSONObject.NULL)
+              .put("sample_window_ms", state.liveTrafficRate.sampleWindowMs ?: JSONObject.NULL)
+              .put("note", state.liveTrafficRate.note),
           ),
       )
+      .put("host_alerts", JSONArray(state.hostAlerts.map { it.toJson() }))
       .put("host_device", state.hostDevice.toJson())
       .put("dns_summary", DnsDomainRestHandler.dnsSettingsToJson(state.dnsDomain.dnsSettings))
       .put(
@@ -493,6 +542,7 @@ internal object RestApiJsonMapper {
       pol?.lastCounterSource
         ?: client.telemetrySource.takeIf { !it.equals("Unavailable", ignoreCase = true) }
 
+    val presentation = com.example.policy.ClientAccessReducer.fromClient(client)
     return JSONObject()
       .put("mac", client.associationMac)
       .put("device_name", client.label)
@@ -506,7 +556,7 @@ internal object RestApiJsonMapper {
       .put("desired_access", if (client.desiredSharing == SharingAuthState.PAUSED) "PAUSE" else "ALLOW")
       .put("pause_reasons", JSONArray(reasons))
       .put("operational_status", client.operationalStatus.wireName)
-      .put("operational_label", client.operationalStatus.label)
+      .put("operational_label", presentation.statusLabel)
       .put("operation_status", client.pauseOperationStatus.wireName)
       .put("policy_version", pol?.policyVersion ?: 1L)
       .put("native_api_call_status", client.nativeApiCallStatus.wireName)
@@ -519,6 +569,16 @@ internal object RestApiJsonMapper {
       .put("pending_action_halted", client.pendingActionHalted)
       .put("pending_action_attempts", client.pendingActionAttempts)
       .put("pending_action_reason", client.pendingActionReason ?: JSONObject.NULL)
+      .put("pending_action_delivery_state", client.pendingActionDeliveryState ?: pol?.pendingActionDeliveryState ?: JSONObject.NULL)
+      .put("last_release_outcome", client.lastReleaseOutcome ?: pol?.lastReleaseOutcome ?: JSONObject.NULL)
+      .put("last_release_outcome_at_ms", client.lastReleaseOutcomeAtMs ?: pol?.lastReleaseOutcomeAtMs ?: JSONObject.NULL)
+      .put("release_state", presentation.releaseState)
+      .put("retry_release_allowed", presentation.retryReleaseAllowed)
+      .put("operation_in_flight", presentation.operationInFlight)
+      .put("attention_required", presentation.attentionRequired)
+      .put("action_label", presentation.actionLabel)
+      .put("action_op", presentation.actionOp)
+      .put("native_state_note", presentation.nativeStateNote)
       .put("connectivity_verified", client.connectivityStatus.wireName)
       .put("enforcement_status", client.enforcementVerdict.wireName)
       .put(

@@ -11,6 +11,8 @@ import com.example.model.ClientPolicyRecord
 import com.example.model.PauseReason
 import com.example.model.SharingAuthState
 import com.example.model.resolveEffectiveAccessDecision
+import com.example.policy.PendingActionDeliveryState
+import com.example.policy.ReleaseOutcomeCode
 import kotlinx.coroutines.flow.first
 import org.json.JSONArray
 import org.json.JSONObject
@@ -150,6 +152,13 @@ class ClientPolicyStore(private val context: Context) {
         pendingActionNextRetryAtMs = if (clearPending) null else record.pendingActionNextRetryAtMs,
         pendingActionHalted = if (clearPending) false else record.pendingActionHalted,
         pendingActionReason = if (clearPending) null else record.pendingActionReason,
+        pendingActionDeliveryState =
+          when {
+            !clearPending -> record.pendingActionDeliveryState
+            record.pendingActionDeliveryState == PendingActionDeliveryState.LEGACY_AMBIGUOUS && !decision.isPaused ->
+              PendingActionDeliveryState.LEGACY_AMBIGUOUS
+            else -> null
+          },
       )
     }
 
@@ -324,6 +333,15 @@ class ClientPolicyStore(private val context: Context) {
               allowRemaining -> reason
               else -> null
             },
+          pendingActionDeliveryState =
+            when {
+              pause || allowRemaining -> PendingActionDeliveryState.NOT_DISPATCHED
+              else -> null
+            },
+          lastReleaseOutcome = if (pause) null else base.lastReleaseOutcome,
+          lastReleaseOutcomeAtMs = if (pause) null else base.lastReleaseOutcomeAtMs,
+          lastReleaseOpId = if (pause) null else base.lastReleaseOpId,
+          lastReleasePolicyVersion = if (pause) null else base.lastReleasePolicyVersion,
         )
       return syncDerivedFlags(
         tentative,
@@ -393,7 +411,7 @@ class ClientPolicyStore(private val context: Context) {
           offlineResumePending =
             when {
               !allowNow -> false
-              scheduleEndedToAllow -> true
+              scheduleEndedToAllow -> !isCurrentlyAssociated
               else -> base.offlineResumePending
             },
           pendingNativeAction = nextPendingAction,
@@ -409,6 +427,16 @@ class ClientPolicyStore(private val context: Context) {
               scheduleEndedHeld -> null
               else -> base.pendingActionReason
             },
+          pendingActionDeliveryState =
+            when {
+              scheduleStarted || scheduleEndedToAllow -> PendingActionDeliveryState.NOT_DISPATCHED
+              scheduleEndedHeld -> if (base.pendingNativeAction == "PAUSE") base.pendingActionDeliveryState else null
+              else -> base.pendingActionDeliveryState
+            },
+          lastReleaseOutcome = if (scheduleStarted) null else base.lastReleaseOutcome,
+          lastReleaseOutcomeAtMs = if (scheduleStarted) null else base.lastReleaseOutcomeAtMs,
+          lastReleaseOpId = if (scheduleStarted) null else base.lastReleaseOpId,
+          lastReleasePolicyVersion = if (scheduleStarted) null else base.lastReleasePolicyVersion,
         )
       return syncDerivedFlags(
         tentative,
@@ -441,6 +469,11 @@ class ClientPolicyStore(private val context: Context) {
           pendingActionNextRetryAtMs = null,
           pendingActionHalted = false,
           pendingActionReason = reason,
+          pendingActionDeliveryState = PendingActionDeliveryState.NOT_DISPATCHED,
+          lastReleaseOutcome = if (normAction == "PAUSE") null else record.lastReleaseOutcome,
+          lastReleaseOutcomeAtMs = if (normAction == "PAUSE") null else record.lastReleaseOutcomeAtMs,
+          lastReleaseOpId = if (normAction == "PAUSE") null else record.lastReleaseOpId,
+          lastReleasePolicyVersion = if (normAction == "PAUSE") null else record.lastReleasePolicyVersion,
         ),
         respectEmptyPauseReasons = true,
       )
@@ -452,6 +485,8 @@ class ClientPolicyStore(private val context: Context) {
       nextRetryAtMs: Long?,
       halted: Boolean,
       opId: String? = record.pendingActionOpId,
+      deliveryState: String =
+        if (halted) PendingActionDeliveryState.FAILED else PendingActionDeliveryState.NOT_DISPATCHED,
     ): ClientPolicyRecord =
       syncDerivedFlags(
         record.copy(
@@ -459,19 +494,56 @@ class ClientPolicyStore(private val context: Context) {
           pendingActionAttempts = record.pendingActionAttempts + 1,
           pendingActionNextRetryAtMs = if (halted) null else nextRetryAtMs,
           pendingActionHalted = halted,
+          pendingActionDeliveryState = deliveryState,
           lastResumeAttemptMs = if (record.pendingNativeAction == "RESUME") attemptMs else record.lastResumeAttemptMs,
         ),
         respectEmptyPauseReasons = true,
       )
 
+    /**
+     * Atomically clears pending write intent, offline flag, and retry metadata after an online
+     * native resume invocation returned success with unavailable readback after bounded checks.
+     * Preserves durable unverified-outcome evidence without marking the policy natively verified.
+     */
+    fun markOnlineResumeAppliedUnverified(
+      record: ClientPolicyRecord,
+      attemptMs: Long = System.currentTimeMillis(),
+      opId: String? = record.pendingActionOpId,
+    ): ClientPolicyRecord {
+      if (record.effectivePauseReasons.isNotEmpty()) return record
+      return syncDerivedFlags(
+        record.copy(
+          offlineResumePending = false,
+          pendingNativeAction = null,
+          pendingActionOpId = null,
+          pendingActionAttempts = 0,
+          pendingActionNextRetryAtMs = null,
+          pendingActionHalted = false,
+          pendingActionReason = null,
+          pendingActionDeliveryState = null,
+          lastResumeAttemptMs = attemptMs,
+          lastReleaseOutcome = ReleaseOutcomeCode.APPLIED_UNVERIFIED,
+          lastReleaseOutcomeAtMs = attemptMs,
+          lastReleaseOpId = opId,
+          lastReleasePolicyVersion = record.policyVersion,
+        ),
+        respectEmptyPauseReasons = true,
+      )
+    }
+
     fun clearPendingNativeAction(
       record: ClientPolicyRecord,
       confirmedAction: String? = null,
       attemptMs: Long? = null,
+      opId: String? = record.pendingActionOpId,
     ): ClientPolicyRecord {
       val shouldClear =
-        confirmedAction == null || record.pendingNativeAction == null || record.pendingNativeAction == confirmedAction
+        confirmedAction == null ||
+          record.pendingNativeAction == null ||
+          record.pendingNativeAction == confirmedAction ||
+          record.pendingActionDeliveryState == PendingActionDeliveryState.LEGACY_AMBIGUOUS
       if (!shouldClear) return record
+      val isResumeConfirmed = confirmedAction == "RESUME"
       return syncDerivedFlags(
         record.copy(
           offlineResumePending = if (confirmedAction == "RESUME" || confirmedAction == null) false else record.offlineResumePending,
@@ -481,7 +553,12 @@ class ClientPolicyStore(private val context: Context) {
           pendingActionNextRetryAtMs = null,
           pendingActionHalted = false,
           pendingActionReason = null,
-          lastResumeAttemptMs = if (confirmedAction == "RESUME" && attemptMs != null) attemptMs else record.lastResumeAttemptMs,
+          pendingActionDeliveryState = null,
+          lastResumeAttemptMs = if (isResumeConfirmed && attemptMs != null) attemptMs else record.lastResumeAttemptMs,
+          lastReleaseOutcome = if (isResumeConfirmed) ReleaseOutcomeCode.CONFIRMED_ACTIVE else record.lastReleaseOutcome,
+          lastReleaseOutcomeAtMs = if (isResumeConfirmed && attemptMs != null) attemptMs else record.lastReleaseOutcomeAtMs,
+          lastReleaseOpId = if (isResumeConfirmed) opId ?: record.lastReleaseOpId else record.lastReleaseOpId,
+          lastReleasePolicyVersion = if (isResumeConfirmed) record.policyVersion else record.lastReleasePolicyVersion,
         ),
         respectEmptyPauseReasons = true,
       )
@@ -824,13 +901,43 @@ class ClientPolicyStore(private val context: Context) {
         val parsedOfflinePending = item.optBoolean("offlineResumePending", false)
         val rawPendingAction =
           item.optString("pendingNativeAction", "").takeIf { it == "PAUSE" || it == "RESUME" }
+        val rawDeliveryState =
+          item.optString("pendingActionDeliveryState", "")
+            .takeIf { it.isNotBlank() && it != "null" }
+        val parsedLastReleaseOutcome =
+          item.optString("lastReleaseOutcome", "").takeIf { it.isNotBlank() && it != "null" }
+        val parsedLastReleaseOutcomeAtMs =
+          if (item.isNull("lastReleaseOutcomeAtMs")) null else item.optLong("lastReleaseOutcomeAtMs")
+        val parsedLastReleaseOpId =
+          item.optString("lastReleaseOpId", "").takeIf { it.isNotBlank() && it != "null" }
+        val parsedLastReleasePolicyVersion =
+          if (item.isNull("lastReleasePolicyVersion")) null else item.optLong("lastReleasePolicyVersion")
+
+        val allowContext = parsedPauseReasons.isEmpty() && sharing == SharingAuthState.ACTIVE
+        val supersededByCompletedRelease =
+          allowContext &&
+            (parsedLastReleaseOutcome == ReleaseOutcomeCode.APPLIED_UNVERIFIED ||
+              parsedLastReleaseOutcome == ReleaseOutcomeCode.CONFIRMED_ACTIVE) &&
+            (parsedLastReleasePolicyVersion != null && parsedLastReleasePolicyVersion >= version)
+
+        val migratedOfflinePending =
+          if (supersededByCompletedRelease) false else parsedOfflinePending
         val migratedPendingAction =
-          rawPendingAction
-            ?: if (parsedOfflinePending && parsedPauseReasons.isEmpty() && sharing == SharingAuthState.ACTIVE) {
-              "RESUME"
-            } else {
-              null
-            }
+          when {
+            supersededByCompletedRelease && (rawPendingAction == "RESUME" || rawPendingAction == null) -> null
+            rawPendingAction != null -> rawPendingAction
+            migratedOfflinePending && allowContext -> "RESUME"
+            else -> null
+          }
+        val migratedDeliveryState =
+          when {
+            supersededByCompletedRelease -> null
+            rawDeliveryState != null -> rawDeliveryState
+            // Legacy v0.14 records had no delivery state: mark ambiguous rather than inferring success/failure.
+            migratedPendingAction == "RESUME" && allowContext -> PendingActionDeliveryState.LEGACY_AMBIGUOUS
+            migratedPendingAction == "PAUSE" -> PendingActionDeliveryState.NOT_DISPATCHED
+            else -> null
+          }
         val rawRecord =
           ClientPolicyRecord(
             mac = norm,
@@ -857,7 +964,7 @@ class ClientPolicyStore(private val context: Context) {
             pauseReasons = parsedPauseReasons,
             lastCounterSource = item.optString("lastCounterSource", "").takeIf { it.isNotBlank() && it != "null" },
             discontinuityCount = item.optInt("discontinuityCount", 0).coerceAtLeast(0),
-            offlineResumePending = parsedOfflinePending,
+            offlineResumePending = migratedOfflinePending,
             lastResumeAttemptMs = if (item.isNull("lastResumeAttemptMs")) null else item.optLong("lastResumeAttemptMs"),
             activeScheduleIds = activeScheduleIds,
             pendingNativeAction = migratedPendingAction,
@@ -871,6 +978,11 @@ class ClientPolicyStore(private val context: Context) {
             pendingActionReason =
               item.optString("pendingActionReason", "").takeIf { it.isNotBlank() && it != "null" }
                 ?: if (rawPendingAction == null && migratedPendingAction == "RESUME") "legacy_offline_resume_pending" else null,
+            pendingActionDeliveryState = migratedDeliveryState,
+            lastReleaseOutcome = parsedLastReleaseOutcome,
+            lastReleaseOutcomeAtMs = parsedLastReleaseOutcomeAtMs,
+            lastReleaseOpId = parsedLastReleaseOpId,
+            lastReleasePolicyVersion = parsedLastReleasePolicyVersion,
           )
         map[norm] = syncDerivedFlags(rawRecord, respectEmptyPauseReasons = reasonsArr != null)
       }
@@ -917,7 +1029,12 @@ class ClientPolicyStore(private val context: Context) {
             .put("pendingActionAttempts", rec.pendingActionAttempts)
             .put("pendingActionNextRetryAtMs", rec.pendingActionNextRetryAtMs ?: JSONObject.NULL)
             .put("pendingActionHalted", rec.pendingActionHalted)
-            .put("pendingActionReason", rec.pendingActionReason ?: JSONObject.NULL),
+            .put("pendingActionReason", rec.pendingActionReason ?: JSONObject.NULL)
+            .put("pendingActionDeliveryState", rec.pendingActionDeliveryState ?: JSONObject.NULL)
+            .put("lastReleaseOutcome", rec.lastReleaseOutcome ?: JSONObject.NULL)
+            .put("lastReleaseOutcomeAtMs", rec.lastReleaseOutcomeAtMs ?: JSONObject.NULL)
+            .put("lastReleaseOpId", rec.lastReleaseOpId ?: JSONObject.NULL)
+            .put("lastReleasePolicyVersion", rec.lastReleasePolicyVersion ?: JSONObject.NULL),
         )
       }
       return root.toString()

@@ -154,15 +154,21 @@ object PolicyReconcileLogic {
       return ReconcileDecision.Skip
     }
     val attemptsSoFar = activeTracker?.attempts ?: 0
-    val pendingResume = policy.offlineResumePending || policy.pendingNativeAction == "RESUME"
+    val deliveryState = policy.pendingActionDeliveryState
+    val isObservationOnly =
+      deliveryState == PendingActionDeliveryState.DISPATCHED_UNVERIFIED ||
+        policy.lastReleaseOutcome == ReleaseOutcomeCode.APPLIED_UNVERIFIED
+    val isLegacyAmbiguous = deliveryState == PendingActionDeliveryState.LEGACY_AMBIGUOUS
+    val pendingResume =
+      (policy.offlineResumePending || policy.pendingNativeAction == "RESUME") &&
+        !isObservationOnly &&
+        !isLegacyAmbiguous
 
     if (!decision.isPaused) {
       // Only attempt background native resume when client is back online (associated)
-      // and either native telemetry still shows paused OR an app-owned resume is pending
-      // with unreadable native state. If liveIsPaused == false, native is already active.
-      val needsResumeCheck =
-        isCurrentlyAssociated &&
-          (liveIsPaused == true || (liveIsPaused == null && pendingResume))
+      // and there is genuine undelivered app-owned release work (NOT observation-only
+      // completed writes, NOT legacy ambiguous flags, and NOT unrelated Samsung pauses).
+      val needsResumeCheck = isCurrentlyAssociated && pendingResume && liveIsPaused != false
       if (!needsResumeCheck) {
         return ReconcileDecision.Skip
       }
@@ -339,6 +345,8 @@ interface HotspotPolicyBackend {
   fun getAboutInfo(): AppAboutInfo
 
   fun getHostDeviceDiagnostics(forceRefresh: Boolean = false): HostDeviceDiagnostics
+
+  fun getHostDeviceHistoryJson(): org.json.JSONObject = org.json.JSONObject()
 
   fun getDnsDomainState(): DnsDomainUiState
 

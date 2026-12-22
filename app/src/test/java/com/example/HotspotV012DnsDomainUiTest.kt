@@ -519,6 +519,10 @@ class HotspotV012DnsDomainUiTest {
             upstreamMode = "CELLULAR",
           )
 
+        override suspend fun readPreferTestNetworks(): Result<Boolean?> = Result.success(false)
+
+        override suspend fun isDatapathReady(): Result<Unit> = Result.success(Unit)
+
         override suspend fun setPreferTestNetworks(prefer: Boolean): Result<Boolean> {
           prefHistory.add(prefer)
           return Result.success(prefer)
@@ -827,11 +831,11 @@ class HotspotV012DnsDomainUiTest {
     composeTestRule.onNodeWithTag("nav_server").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("server_tab_list").performScrollToNode(hasTestTag("host_device_card"))
-    composeTestRule.onNodeWithTag("host_battery_percent_row").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("host_battery_percent_row").performScrollTo().assertIsDisplayed()
     composeTestRule
       .onNode(hasTestTag("host_battery_temp_row") and hasAnyDescendant(hasText("33.2 °C")))
       .assertExists()
-    composeTestRule.onNodeWithTag("refresh_host_device_button").performClick()
+    composeTestRule.onNodeWithTag("refresh_host_device_button").performScrollTo().performClick()
     assertTrue(hostRefreshed)
 
     composeTestRule.onNodeWithTag("server_tab_list").performScrollToNode(hasTestTag("server_shizuku_card"))

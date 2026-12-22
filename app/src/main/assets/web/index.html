@@ -14,7 +14,7 @@
       <div class="logo" aria-hidden="true">GH</div>
       <div>
         <strong>Galaxy Hotspot</strong>
-        <small id="brandVersion">CONTROL CENTER v0.14</small>
+        <small id="brandVersion">CONTROL CENTER v0.15</small>
       </div>
     </div>
 
@@ -314,25 +314,76 @@
       <div class="panel setting-card" id="serverHostDeviceCard">
         <div class="section-head" style="margin-bottom:0;">
           <div>
-            <h3>Host Device Telemetry</h3>
-            <p>Reported by Android BatteryManager (no invasive permissions; Unavailable if sensor is silent)</p>
+            <h3>Host Device &amp; Uptimes</h3>
+            <p>Three independent monotonic timers and cached device telemetry (zero extra control traffic)</p>
           </div>
-          <button class="button small secondary" id="hostDeviceRefreshBtn" type="button">↻ Refresh battery</button>
+          <button class="button small secondary" id="hostDeviceRefreshBtn" type="button">↻ Refresh host</button>
         </div>
-        <div class="metrics metrics-3" style="margin-bottom:0;">
+
+        <div class="metrics metrics-3" style="margin-bottom:0;" id="hostUptimeCards">
           <div class="host-kpi">
-            <span class="label">Battery level</span>
-            <strong id="hostBatteryPct">—</strong>
+            <span class="label">Device uptime</span>
+            <strong id="hostDeviceUptime">—</strong>
+            <span class="uptime-provenance" id="hostDeviceBootApprox">Boot: —</span>
           </div>
           <div class="host-kpi">
-            <span class="label">Charging state</span>
-            <strong id="hostChargingState">—</strong>
+            <span class="label">Hotspot uptime</span>
+            <strong id="hostHotspotUptime">—</strong>
+            <span class="uptime-provenance" id="hostHotspotUptimeProv">Unavailable</span>
           </div>
           <div class="host-kpi">
-            <span class="label">Battery temperature</span>
-            <strong id="hostBatteryTemp">—</strong>
+            <span class="label">Server uptime</span>
+            <strong id="hostServerUptime">—</strong>
+            <span class="uptime-provenance" id="hostServerUptimeProv">Current listener instance</span>
           </div>
         </div>
+
+        <div id="hostAlertsContainer" class="host-alert-list" style="display:none;"></div>
+
+        <div class="host-details-grid">
+          <div class="host-subcard">
+            <h4>Power &amp; Thermal</h4>
+            <div class="host-kv"><span>Battery level</span><strong id="hostBatteryPct">—</strong></div>
+            <div class="host-kv"><span>Charging state</span><strong id="hostChargingState">—</strong></div>
+            <div class="host-kv"><span>Battery temp</span><strong id="hostBatteryTemp">—</strong></div>
+            <div class="host-kv"><span>Thermal status</span><strong id="hostThermalStatus">Unavailable</strong></div>
+            <div class="host-kv"><span>Power saver</span><strong id="hostPowerSave">Unavailable</strong></div>
+            <div class="host-kv"><span>Interactive</span><strong id="hostInteractive">Unavailable</strong></div>
+          </div>
+          <div class="host-subcard">
+            <h4>Device</h4>
+            <div class="host-kv"><span>Hardware</span><strong id="hostModel">Unavailable</strong></div>
+            <div class="host-kv"><span>OS / API</span><strong id="hostOs">Unavailable</strong></div>
+            <div class="host-kv"><span>RAM</span><strong id="hostRam">Unavailable</strong></div>
+            <div class="host-kv"><span>Data storage</span><strong id="hostStorage">Unavailable</strong></div>
+          </div>
+          <div class="host-subcard">
+            <h4>Connectivity &amp; Traffic</h4>
+            <div class="host-kv"><span>Upstream</span><strong id="hostUpstream">Unknown</strong></div>
+            <div class="host-kv"><span>Last change</span><strong id="hostUpstreamChange">—</strong></div>
+            <div class="host-kv"><span>Interface</span><strong id="hostInterface">Unavailable</strong></div>
+            <div class="host-kv"><span>Clients</span><strong id="hostClientsCount">—</strong></div>
+            <div class="host-kv"><span>Band</span><strong id="hostBand">Unknown</strong></div>
+            <div class="host-kv"><span>Tailscale</span><strong id="hostTailscale">—</strong></div>
+            <div class="host-kv"><span>Live client rate</span><strong id="hostLiveTraffic">Unavailable</strong></div>
+          </div>
+          <div class="host-subcard">
+            <h4>Server Health</h4>
+            <div class="host-kv"><span>Listener status</span><strong id="hostServerStatus">—</strong></div>
+            <div class="host-kv"><span>App version</span><strong id="hostAppVersion">—</strong></div>
+            <div class="host-kv"><span>Shizuku / UserSvc</span><strong id="hostShizukuReady">—</strong></div>
+            <div class="host-kv"><span>Browser sessions</span><strong id="hostSessionsCount">—</strong></div>
+            <div class="host-kv"><span>Last snapshot</span><strong id="hostSnapshotAge">Unavailable</strong></div>
+            <div class="host-kv"><span>API today</span><strong id="hostApiToday">0</strong></div>
+            <div class="host-kv"><span>API lifetime</span><strong id="hostApiLifetime">0</strong></div>
+          </div>
+        </div>
+
+        <details id="hostHistoryDetails" class="host-history-details">
+          <summary>24-hour battery &amp; temperature history (on demand)</summary>
+          <div id="hostHistoryBody" class="note" style="margin-top:8px;">Expand to load up to 288 5-minute buckets.</div>
+        </details>
+
         <div class="note" id="hostDeviceNote">Waiting for host device telemetry...</div>
       </div>
 

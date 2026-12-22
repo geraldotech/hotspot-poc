@@ -82,6 +82,7 @@ class EmbeddedRestServer(
   val state: StateFlow<RestServerUiState> = _state.asStateFlow()
 
   private val requestSeq = AtomicInteger(0)
+  private val apiDayAggregator = com.example.device.ApiDayAggregator()
 
   fun refreshNetworkSnapshot() {
     val snap = networkSnapshotDiscoverer()
@@ -428,6 +429,7 @@ class EmbeddedRestServer(
         hotspotInterfaceName = resolution.hotspotInterfaceName,
         availableInterfaces = resolution.availableInterfaces,
         startedAtMs = System.currentTimeMillis(),
+        startedAtElapsedMs = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrNull(),
         lastError = partialError,
       )
     }
@@ -503,6 +505,7 @@ class EmbeddedRestServer(
         tailscaleStatusNote = access?.tailscaleStatusNote ?: it.tailscaleStatusNote,
         activeListeners = emptyList(),
         startedAtMs = null,
+        startedAtElapsedMs = null,
         foregroundServiceActive = false,
       )
     }
@@ -572,10 +575,11 @@ class EmbeddedRestServer(
         val durMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
         val reqMethod = (parsed as? ParseResult.Ok)?.req?.method ?: "BAD_REQ"
         val reqPath = (parsed as? ParseResult.Ok)?.req?.rawPath?.substringBefore('?') ?: "/"
+        val completedAtMs = System.currentTimeMillis()
         val entry =
           HttpRequestAuditEntry(
             id = "req_${requestSeq.incrementAndGet()}_${UUID.randomUUID().toString().take(4)}",
-            timestampMs = System.currentTimeMillis(),
+            timestampMs = completedAtMs,
             method = reqMethod,
             path = reqPath,
             remoteIp = remoteIp,
@@ -584,11 +588,13 @@ class EmbeddedRestServer(
             durationMs = durMs,
             note = response.note,
           )
+        val dayStats = apiDayAggregator.recordCompletedRequest(reqPath, response.statusCode, completedAtMs)
         _state.update { s ->
           s.copy(
             totalRequests = s.totalRequests + 1L,
             authFailures = s.authFailures + if (response.statusCode == 401) 1L else 0L,
             rateLimitedCount = s.rateLimitedCount + if (response.statusCode == 429) 1L else 0L,
+            apiDayStats = dayStats,
             recentRequests = (listOf(entry) + s.recentRequests).take(MAX_AUDIT_ENTRIES),
           )
         }

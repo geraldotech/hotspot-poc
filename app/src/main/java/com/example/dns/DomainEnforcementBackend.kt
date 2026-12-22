@@ -33,9 +33,11 @@ interface DomainEnforcementBackend {
 
 interface TestNetworkPlatformBridge {
   suspend fun probeCapabilities(): DomainCapabilityProbeResult
+  suspend fun readPreferTestNetworks(): Result<Boolean?> = Result.success(null)
   suspend fun setPreferTestNetworks(prefer: Boolean): Result<Boolean>
   suspend fun saveRollbackJournal(pending: Boolean, previousPreferTestNetworks: Boolean?)
-  suspend fun isDatapathReady(): Result<Unit> = Result.success(Unit)
+  suspend fun isDatapathReady(): Result<Unit> =
+    Result.failure(UnsupportedOperationException("Test TUN datapath readiness has not been verified."))
   suspend fun startTestTunDatapath(
     dnsConfig: DnsSettings,
     filterEngine: DomainFilterEngine,
@@ -197,6 +199,9 @@ class TestTunDomainBackend(
   private val inspectedCounter = AtomicLong(0L)
   private val blockedCounter = AtomicLong(0L)
   private val skippedCounter = AtomicLong(0L)
+  private var rollbackPendingState: Boolean = false
+  private var savedPreviousPreferTestNetworks: Boolean? = null
+  private var activeBackendSessionId: String? = null
 
   private val _status =
     MutableStateFlow(
@@ -211,6 +216,8 @@ class TestTunDomainBackend(
     )
 
   override suspend fun probe(): DomainCapabilityProbeResult = platformBridge.probeCapabilities()
+
+  fun isRollbackPending(): Boolean = rollbackPendingState
 
   override suspend fun activate(config: DnsSettings, rules: List<DomainRule>): BackendActivationResult {
     if (!isOptInConfirmed()) {
@@ -297,17 +304,65 @@ class TestTunDomainBackend(
       )
     }
 
-    // Record rollback journal BEFORE toggling setPreferTestNetworks
-    platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+    if (rollbackPendingState) {
+      val blocked =
+        DomainEnforcementStatus(
+          configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
+          effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
+          state = DomainEnforcementState.DEGRADED,
+          active = false,
+          rollbackPending = true,
+          reasonCode = "ROLLBACK_PENDING",
+          summary = "Rollback pending from a previous operation. Stop & restore cleanly before re-enabling.",
+          lastCheckedAtMs = System.currentTimeMillis(),
+        )
+      _status.value = blocked
+      return BackendActivationResult(
+        ok = false,
+        status = blocked,
+        errorCode = "ROLLBACK_PENDING",
+        errorMessage = blocked.summary,
+      )
+    }
+
+    // Read real prior preferTestNetworks state before mutating; refuse if unknown!
+    val prevReadRes = runCatching { platformBridge.readPreferTestNetworks() }.getOrElse { Result.failure(it) }
+    val priorPrefer = prevReadRes.getOrNull()
+    if (prevReadRes.isFailure || priorPrefer == null) {
+      val err = prevReadRes.exceptionOrNull()?.message ?: "Prior preferTestNetworks state is unreadable."
+      val unknownState =
+        DomainEnforcementStatus(
+          configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
+          effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
+          state = DomainEnforcementState.UNSUPPORTED,
+          active = false,
+          reasonCode = "PREFER_TEST_NETWORKS_STATE_UNKNOWN",
+          summary = "Saved — not enforced. Refusing to toggle preferTestNetworks because prior state could not be read ($err).",
+          lastCheckedAtMs = System.currentTimeMillis(),
+        )
+      _status.value = unknownState
+      return BackendActivationResult(
+        ok = false,
+        status = unknownState,
+        errorCode = "PREFER_TEST_NETWORKS_STATE_UNKNOWN",
+        errorMessage = unknownState.summary,
+      )
+    }
+
+    // Record rollback journal with the verified prior state BEFORE toggling setPreferTestNetworks
+    savedPreviousPreferTestNetworks = priorPrefer
+    platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = priorPrefer)
     val preferRes = runCatching { platformBridge.setPreferTestNetworks(true) }.getOrElse { Result.failure(it) }
     if (preferRes.isFailure) {
       val err = preferRes.exceptionOrNull()?.message ?: "setPreferTestNetworks failed"
-      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(priorPrefer) }.getOrElse { Result.failure(it) }
       val rolledBackClean = rollbackRes.isSuccess
+      rollbackPendingState = !rolledBackClean
       if (rolledBackClean) {
+        savedPreviousPreferTestNetworks = null
         platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
       } else {
-        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = priorPrefer)
       }
       val failed =
         DomainEnforcementStatus(
@@ -315,10 +370,11 @@ class TestTunDomainBackend(
           effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
           state = DomainEnforcementState.DEGRADED,
           active = false,
+          rollbackPending = !rolledBackClean,
           reasonCode = if (rolledBackClean) "PREFER_TEST_NETWORKS_FAILED" else "PREFER_TEST_NETWORKS_ROLLBACK_PENDING",
           summary =
             if (rolledBackClean) {
-              "Failed to set preferTestNetworks(true): $err. Rolled back safely."
+              "Failed to set preferTestNetworks(true): $err. Restored prior value ($priorPrefer)."
             } else {
               "Failed to set preferTestNetworks(true): $err. Rollback pending (${rollbackRes.exceptionOrNull()?.message ?: "restore failed"})."
             },
@@ -361,14 +417,15 @@ class TestTunDomainBackend(
       }.getOrElse { Result.failure(it) }
 
     if (datapathRes.isFailure) {
-      // Automatic safe rollback — keep rollback journal pending if restoration fails
       val stopRes = runCatching { platformBridge.stopTestTunDatapath() }.getOrElse { Result.failure(it) }
-      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
+      val rollbackRes = runCatching { platformBridge.setPreferTestNetworks(priorPrefer) }.getOrElse { Result.failure(it) }
       val rolledBackClean = stopRes.isSuccess && rollbackRes.isSuccess
+      rollbackPendingState = !rolledBackClean
       if (rolledBackClean) {
+        savedPreviousPreferTestNetworks = null
         platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
       } else {
-        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+        platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = priorPrefer)
       }
       val err = datapathRes.exceptionOrNull()?.message ?: "TUN startup failed"
       val rolledBack =
@@ -377,10 +434,11 @@ class TestTunDomainBackend(
           effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
           state = DomainEnforcementState.DEGRADED,
           active = false,
+          rollbackPending = !rolledBackClean,
           reasonCode = if (rolledBackClean) "TUN_START_FAILED_ROLLED_BACK" else "TUN_START_FAILED_ROLLBACK_PENDING",
           summary =
             if (rolledBackClean) {
-              "Test TUN startup failed ($err); rolled back preferTestNetworks=false without modifying Pause Sharing."
+              "Test TUN startup failed ($err); restored preferTestNetworks=$priorPrefer without modifying Pause Sharing."
             } else {
               "Test TUN startup failed ($err); rollback pending because cleanup failed (stop=${stopRes.isSuccess}, restore=${rollbackRes.isSuccess})."
             },
@@ -397,6 +455,8 @@ class TestTunDomainBackend(
 
     val ifaceSummary = datapathRes.getOrDefault("testtun")
     val isWifiSharing = cap.upstreamMode.equals("WIFI_SHARING", ignoreCase = true)
+    val sessionId = java.util.UUID.randomUUID().toString().take(12)
+    activeBackendSessionId = sessionId
     val applied =
       DomainEnforcementStatus(
         configuredMode = DomainEnforcementMode.TEST_TUN_SHIZZY_PORT,
@@ -404,6 +464,9 @@ class TestTunDomainBackend(
         state = if (isWifiSharing) DomainEnforcementState.DEGRADED else DomainEnforcementState.APPLIED_TO_HOTSPOT,
         active = true,
         partialCoverage = isWifiSharing,
+        rollbackPending = false,
+        appliedGenerationId = filterEngine.currentSnapshot().generationId,
+        backendSessionId = sessionId,
         reasonCode = if (isWifiSharing) "PARTIAL_WIFI_SHARING_COVERAGE" else "TEST_TUN_APPLIED_UNVERIFIED_CLIENT",
         summary =
           if (isWifiSharing) {
@@ -422,17 +485,29 @@ class TestTunDomainBackend(
 
   override suspend fun updateRules(rules: List<DomainRule>): BackendActivationResult {
     // Atomic rule snapshot is read directly by datapath via DomainFilterEngine
-    return BackendActivationResult(ok = true, status = _status.value)
+    val next = _status.value.copy(appliedGenerationId = filterEngine.currentSnapshot().generationId)
+    _status.value = next
+    return BackendActivationResult(ok = true, status = next)
   }
 
   override suspend fun stopAndRestore(): BackendRestoreResult {
     val stopRes = runCatching { platformBridge.stopTestTunDatapath() }.getOrElse { Result.failure(it) }
-    val restorePrefRes = runCatching { platformBridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
-    val clean = stopRes.isSuccess && restorePrefRes.isSuccess
+    val restoreTarget = savedPreviousPreferTestNetworks
+    val restorePrefRes =
+      if (restoreTarget != null) {
+        runCatching { platformBridge.setPreferTestNetworks(restoreTarget) }.getOrElse { Result.failure(it) }
+      } else {
+        // Nothing was mutated by this session (or journal lacks prior state): avoid blindly writing false
+        Result.failure(IllegalStateException("Previous preferTestNetworks value is unknown."))
+      }
+    val clean = stopRes.isSuccess && (restoreTarget == null && !rollbackPendingState || restorePrefRes.isSuccess)
+    rollbackPendingState = !clean
     if (clean) {
+      savedPreviousPreferTestNetworks = null
+      activeBackendSessionId = null
       platformBridge.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
     } else {
-      platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = false)
+      platformBridge.saveRollbackJournal(pending = true, previousPreferTestNetworks = restoreTarget)
     }
     val status =
       DomainEnforcementStatus(
@@ -440,10 +515,15 @@ class TestTunDomainBackend(
         effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
         state = if (clean) DomainEnforcementState.NOT_ENFORCED else DomainEnforcementState.DEGRADED,
         active = false,
+        rollbackPending = !clean,
         reasonCode = if (clean) "STOPPED_AND_RESTORED" else "RESTORE_PENDING",
         summary =
           if (clean) {
-            "Test Network TUN stopped cleanly and setPreferTestNetworks(false) restored."
+            if (restoreTarget != null) {
+              "Test Network TUN stopped cleanly and setPreferTestNetworks($restoreTarget) restored."
+            } else {
+              "Test Network TUN stopped cleanly; no prior preferTestNetworks change to revert."
+            }
           } else {
             "Rollback pending: cleanup failed (stop=${stopRes.isSuccess}, restore=${restorePrefRes.isSuccess})."
           },
@@ -585,11 +665,27 @@ class DomainEnforcementCoordinator(
   private val testTunBackend: TestTunDomainBackend,
 ) {
   private val opMutex = Mutex()
+  private var activeBackend: DomainEnforcementBackend = configOnlyBackend
   private var activeBackendMode: DomainEnforcementMode = DomainEnforcementMode.CONFIG_ONLY
   private val _status = MutableStateFlow(DomainEnforcementStatus())
   val status: Flow<DomainEnforcementStatus> = _status.asStateFlow()
 
   fun currentStatus(): DomainEnforcementStatus = _status.value
+
+  suspend fun setRollbackPendingStatus(reason: String) {
+    opMutex.withLock {
+      _status.value =
+        _status.value.copy(
+          effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
+          state = DomainEnforcementState.DEGRADED,
+          active = false,
+          rollbackPending = true,
+          reasonCode = "ROLLBACK_PENDING",
+          summary = reason,
+          lastCheckedAtMs = System.currentTimeMillis(),
+        )
+    }
+  }
 
   suspend fun startOrApply(
     requestedMode: DomainEnforcementMode,
@@ -597,11 +693,36 @@ class DomainEnforcementCoordinator(
     rules: List<DomainRule>,
   ): BackendActivationResult =
     opMutex.withLock {
+      if (_status.value.rollbackPending && requestedMode != DomainEnforcementMode.CONFIG_ONLY) {
+        val blocked =
+          _status.value.copy(
+            configuredMode = requestedMode,
+            active = false,
+            rollbackPending = true,
+            reasonCode = "ROLLBACK_PENDING",
+          )
+        _status.value = blocked
+        return@withLock BackendActivationResult(
+          ok = false,
+          status = blocked,
+          errorCode = "ROLLBACK_PENDING",
+          errorMessage = blocked.summary,
+        )
+      }
       // Mutual exclusion: stop any prior non-config backend before switching
-      if (activeBackendMode == DomainEnforcementMode.TEST_TUN_SHIZZY_PORT &&
-        requestedMode != DomainEnforcementMode.TEST_TUN_SHIZZY_PORT
-      ) {
-        testTunBackend.stopAndRestore()
+      if (activeBackend !== configOnlyBackend && requestedMode != activeBackendMode) {
+        val stopRes = activeBackend.stopAndRestore()
+        if (!stopRes.ok || stopRes.status.rollbackPending) {
+          _status.value = stopRes.status
+          return@withLock BackendActivationResult(
+            ok = false,
+            status = stopRes.status,
+            errorCode = "ROLLBACK_PENDING",
+            errorMessage = stopRes.message,
+          )
+        }
+        activeBackend = configOnlyBackend
+        activeBackendMode = DomainEnforcementMode.CONFIG_ONLY
       }
       val resolvedBackendMode =
         when (requestedMode) {
@@ -622,25 +743,20 @@ class DomainEnforcementCoordinator(
         }
 
       val result = targetBackend.activate(dnsConfig, rules)
-      activeBackendMode =
-        if (result.ok && resolvedBackendMode == DomainEnforcementMode.TEST_TUN_SHIZZY_PORT) {
-          DomainEnforcementMode.TEST_TUN_SHIZZY_PORT
-        } else {
-          DomainEnforcementMode.CONFIG_ONLY
-        }
+      if (result.ok && result.status.active) {
+        activeBackend = targetBackend
+        activeBackendMode = resolvedBackendMode
+      } else {
+        activeBackend = configOnlyBackend
+        activeBackendMode = DomainEnforcementMode.CONFIG_ONLY
+      }
       _status.value = result.status
       result
     }
 
   suspend fun updateRulesOnly(rules: List<DomainRule>): BackendActivationResult =
     opMutex.withLock {
-      val backend: DomainEnforcementBackend =
-        when (activeBackendMode) {
-          DomainEnforcementMode.SAMSUNG_NATIVE_DNS -> samsungNativeBackend
-          DomainEnforcementMode.TEST_TUN_SHIZZY_PORT -> testTunBackend
-          else -> configOnlyBackend
-        }
-      val res = backend.updateRules(rules)
+      val res = activeBackend.updateRules(rules)
       // Invalidate any prior client verification when rules change
       val invalidated =
         if (res.status.state == DomainEnforcementState.VERIFIED_FROM_CLIENT) {
@@ -657,13 +773,11 @@ class DomainEnforcementCoordinator(
 
   suspend fun stopAndRestore(): BackendRestoreResult =
     opMutex.withLock {
-      val res =
-        if (activeBackendMode == DomainEnforcementMode.TEST_TUN_SHIZZY_PORT) {
-          testTunBackend.stopAndRestore()
-        } else {
-          configOnlyBackend.stopAndRestore()
-        }
-      activeBackendMode = DomainEnforcementMode.CONFIG_ONLY
+      val res = activeBackend.stopAndRestore()
+      if (res.ok && !res.status.rollbackPending) {
+        activeBackend = configOnlyBackend
+        activeBackendMode = DomainEnforcementMode.CONFIG_ONLY
+      }
       _status.value = res.status
       res
     }

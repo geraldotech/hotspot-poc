@@ -409,10 +409,10 @@ fun DnsDomainScreen(
             ) {
               val enabledRules = dd.rules.count { it.enabled }
               val pillLabel =
-                if (!enf.active && (enabledRules > 0 || dnsCfg.preset != DnsPreset.SYSTEM)) {
-                  "Saved — not enforced"
-                } else {
-                  enf.state.label
+                when {
+                  enf.rollbackPending -> "Rollback pending"
+                  !enf.active && (enabledRules > 0 || dnsCfg.preset != DnsPreset.SYSTEM) -> "Saved — not enforced"
+                  else -> enf.state.label
                 }
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -649,8 +649,14 @@ fun DnsDomainScreen(
               }
 
               HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-              KeyValueRow("Samsung Native DNS", if (cap.samsungNativeDnsSupported) "Detected" else "Not found")
+              KeyValueRow("Samsung Native DNS", if (cap.samsungNativeDnsSupported) "Detected" else "Blocked / Not found")
               KeyValueRow("Test Network TUN", if (cap.testNetworkSupported) "Service reachable (UID ${cap.executionUid})" else "Unavailable")
+              KeyValueRow("Receive Tethered Queries", if (cap.canReceiveTetheredQueries) "Yes" else "No (blocked)")
+              KeyValueRow("Forward Allowed Queries", if (cap.canForwardAllowedQueries) "Yes" else "No")
+              KeyValueRow("Attribute Clients", if (cap.canAttributeClients) "Yes" else "No")
+              cap.missingPrerequisite?.let { missing ->
+                KeyValueRow("Missing Prerequisite", missing)
+              }
               KeyValueRow("Tailscale Coexistence", if (cap.tailscaleActive) "Active (${cap.tailscaleInterfaces.joinToString()})" else "Not active")
               KeyValueRow("Recommended Mode", cap.recommendedBackend.label)
               Text(

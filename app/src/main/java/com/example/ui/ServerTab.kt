@@ -1132,9 +1132,47 @@ fun ServerTabContent(
       }
     }
 
-    // 6. Host Device Card (Battery %, Charging state, Battery temperature)
+    // 6. Host Device, Uptimes & Health Cards
     item {
       val host = state?.hostDevice ?: HostDeviceDiagnostics()
+      val rs = state?.restServer
+      val nowWall = System.currentTimeMillis()
+      val serverUptime =
+        rs?.startedAtElapsedMs?.let {
+          val el = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrNull()
+          if (el != null) (el - it).coerceAtLeast(0L) else null
+        } ?: rs?.startedAtMs?.let { (nowWall - it).coerceAtLeast(0L) }
+      val hotspotProvLabel =
+        when (state?.hotspotUptimeProvenance) {
+          "EXACT" -> "Session"
+          "OBSERVED_FOR" -> "Observed for"
+          "UNKNOWN" -> "Stale"
+          else -> "Unavailable"
+        }
+      val fmtDur: (Long?) -> String = { ms ->
+        if (ms == null || ms < 0L) "Unavailable"
+        else {
+          val totalSec = ms / 1000L
+          val d = totalSec / 86_400L
+          val h = (totalSec % 86_400L) / 3_600L
+          val m = (totalSec % 3_600L) / 60L
+          val s = totalSec % 60L
+          when {
+            d > 0 -> "${d}d ${h}h ${m}m"
+            h > 0 -> "${h}h ${m}m"
+            m > 0 -> "${m}m ${s}s"
+            else -> "${s}s"
+          }
+        }
+      }
+      val fmtBytesPair: (Long?, Long?) -> String = { avail, total ->
+        if (avail == null || total == null || total <= 0L) "Unavailable"
+        else {
+          val aGb = avail / (1024.0 * 1024.0 * 1024.0)
+          val tGb = total / (1024.0 * 1024.0 * 1024.0)
+          String.format(java.util.Locale.US, "%.1f / %.1f GB free", aGb, tGb)
+        }
+      }
       Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -1155,7 +1193,7 @@ fun ServerTabContent(
               horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Icon(Icons.Filled.BatteryChargingFull, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-              Text("Host Device", style = MaterialTheme.typography.titleMedium)
+              Text("Host Device & Uptimes", style = MaterialTheme.typography.titleMedium)
             }
             OutlinedButton(
               onClick = onRefreshHostDevice,
@@ -1163,12 +1201,83 @@ fun ServerTabContent(
             ) {
               Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(Modifier.width(4.dp))
-              Text("Refresh")
+              Text("Refresh host")
             }
           }
+
+          // Three independent monotonic uptimes first
+          KeyValueRow("Device Uptime", fmtDur(host.deviceUptimeMs), modifier = Modifier.testTag("host_device_uptime_row"))
+          KeyValueRow(
+            "Hotspot Uptime ($hotspotProvLabel${if (state?.hotspotUptimeStale == true) " · stale" else ""})",
+            fmtDur(state?.hotspotUptimeMs),
+            modifier = Modifier.testTag("host_hotspot_uptime_row"),
+          )
+          KeyValueRow("Server Uptime", fmtDur(serverUptime), modifier = Modifier.testTag("host_server_uptime_row"))
+
+          HorizontalDivider()
+
+          // Active host alerts (deduplicated, non-blocking)
+          if (state?.hostAlerts?.isNotEmpty() == true) {
+            state.hostAlerts.forEach { alert ->
+              Text(
+                text = "${alert.title}: ${alert.message}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (alert.severity == "err") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+              )
+            }
+            HorizontalDivider()
+          }
+
+          // Device summary
+          val deviceLabel = listOfNotNull(host.manufacturer, host.model).joinToString(" ").ifBlank { "Unavailable" }
+          val osLabel =
+            buildString {
+              if (!host.androidRelease.isNullOrBlank()) append("Android ${host.androidRelease}")
+              if (host.androidApi != null) append(" (API ${host.androidApi})")
+              if (!host.oneUiVersion.isNullOrBlank()) append(" · One UI ${host.oneUiVersion}")
+            }.ifBlank { "Unavailable" }
+          KeyValueRow("Device", deviceLabel)
+          KeyValueRow("OS", osLabel)
+          KeyValueRow("RAM", fmtBytesPair(host.ramAvailableBytes, host.ramTotalBytes))
+          KeyValueRow("Data Storage", fmtBytesPair(host.storageAvailableBytes, host.storageTotalBytes))
+
+          HorizontalDivider()
+
+          // Power & thermal
           KeyValueRow("Battery Level", host.batteryPercentLabel, modifier = Modifier.testTag("host_battery_percent_row"))
           KeyValueRow("Charging State", host.chargingState, modifier = Modifier.testTag("host_charging_state_row"))
           KeyValueRow("Battery Temperature", host.batteryTemperatureLabel, modifier = Modifier.testTag("host_battery_temp_row"))
+          KeyValueRow("Thermal Status", host.thermalStatusLabel)
+          KeyValueRow("Power Saver", when (host.powerSaveMode) { true -> "On"; false -> "Off"; null -> "Unavailable" })
+          KeyValueRow("Interactive", when (host.interactiveState) { true -> "Interactive"; false -> "Idle"; null -> "Unavailable" })
+
+          HorizontalDivider()
+
+          // Connectivity & Live traffic
+          val connCount = state?.clients?.count { it.isCurrentlyAssociated } ?: 0
+          val maxClients = state?.softApConfig?.maxClients?.toString() ?: "?"
+          KeyValueRow("Upstream", state?.upstreamMode?.label ?: "Unknown")
+          KeyValueRow("Interface", rs?.hotspotInterfaceName ?: "Unavailable")
+          KeyValueRow("Clients", "$connCount / $maxClients")
+          KeyValueRow("Band", state?.softApConfig?.bandSummary ?: "Unknown")
+          val rate = state?.liveTrafficRate
+          val rateLabel =
+            when (rate?.status) {
+              "LIVE" -> "↓ ${rate.rxBytesPerSec ?: 0} B/s · ↑ ${rate.txBytesPerSec ?: 0} B/s"
+              "TOTAL_ONLY" -> "${rate.totalBytesPerSec ?: 0} B/s total"
+              else -> "Unavailable"
+            }
+          KeyValueRow("Live Client Traffic", rateLabel)
+
+          HorizontalDivider()
+
+          // Server health
+          val apiDay = rs?.apiDayStats
+          val snapAge = state?.lastSnapshotAtMs?.let { "${((nowWall - it).coerceAtLeast(0L)) / 1000L}s ago" } ?: "Unavailable"
+          KeyValueRow("Last Snapshot", snapAge)
+          KeyValueRow("API Today", if (apiDay != null && apiDay.dayKey.isNotEmpty()) "${apiDay.requestsToday} (4xx: ${apiDay.errors4xxToday}, 5xx: ${apiDay.errors5xxToday})${if (apiDay.partialCoverage) " · partial" else ""}" else "0")
+          KeyValueRow("API Lifetime", "${rs?.totalRequests ?: 0L}")
+
           Text(
             text = host.telemetryNote,
             style = MaterialTheme.typography.labelSmall,

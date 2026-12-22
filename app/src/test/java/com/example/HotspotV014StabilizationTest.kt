@@ -582,6 +582,8 @@ class HotspotV014StabilizationTest {
     val failingRestoreBridge =
       object : TestNetworkPlatformBridge {
         override suspend fun probeCapabilities() = notReadyBridge.probeCapabilities()
+        override suspend fun readPreferTestNetworks(): Result<Boolean?> = Result.success(false)
+        override suspend fun isDatapathReady(): Result<Unit> = Result.success(Unit)
         override suspend fun setPreferTestNetworks(prefer: Boolean): Result<Boolean> =
           if (prefer) Result.success(true) else Result.failure(IllegalStateException("restore failed"))
         override suspend fun saveRollbackJournal(pending: Boolean, previousPreferTestNetworks: Boolean?) {

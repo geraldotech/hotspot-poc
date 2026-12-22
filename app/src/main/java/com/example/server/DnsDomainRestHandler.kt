@@ -93,6 +93,13 @@ internal object DnsDomainRestHandler {
       .put("set_prefer_test_networks_supported", c.setPreferTestNetworksSupported)
       .put("start_stop_tethering_supported", c.startStopTetheringSupported)
       .put("pause_readback_available_in_test_mode", c.pauseReadbackAvailableInTestMode)
+      .put("can_receive_tethered_queries", c.canReceiveTetheredQueries)
+      .put("can_reply_to_clients", c.canReplyToClients)
+      .put("can_forward_allowed_queries", c.canForwardAllowedQueries)
+      .put("can_attribute_clients", c.canAttributeClients)
+      .put("can_safely_tear_down", c.canSafelyTearDown)
+      .put("missing_prerequisite", c.missingPrerequisite ?: JSONObject.NULL)
+      .put("checked_location", c.checkedLocation ?: JSONObject.NULL)
       .put("upstream_mode", c.upstreamMode)
       .put("upstream_interfaces", JSONArray(c.upstreamInterfaces))
       .put("downstream_interface", c.downstreamInterface ?: JSONObject.NULL)
@@ -110,9 +117,13 @@ internal object DnsDomainRestHandler {
       .put("state", e.state.wireName)
       .put("state_label", e.state.label)
       .put("applied", e.active)
+      .put("active", e.active)
       .put("verified", e.state.name == "VERIFIED_FROM_CLIENT")
       .put("partial_coverage", e.partialCoverage)
       .put("tailscale_conflict_detected", e.tailscaleConflictDetected)
+      .put("rollback_pending", e.rollbackPending)
+      .put("applied_generation_id", e.appliedGenerationId ?: JSONObject.NULL)
+      .put("backend_session_id", e.backendSessionId ?: JSONObject.NULL)
       .put("reason_code", e.reasonCode)
       .put("summary", e.summary)
       .put("limitations", JSONArray(e.limitations))
@@ -171,16 +182,35 @@ internal object DnsDomainRestHandler {
   ): HttpResponseData? {
     val root = segments.getOrNull(2) ?: return null
 
-    // GET /api/v1/server/host-device
-    if (root == "server" && segments.size == 4 && segments[3] == "host-device") {
+    // GET /api/v1/server/host-device/history
+    if (root == "server" && segments.size == 5 && segments[3] == "host-device" && segments[4] == "history") {
       if (method != "GET") return methodNotAllowed(listOf("GET"), requestId, nowMs)
-      val diag = backend.getHostDeviceDiagnostics(forceRefresh = true)
       return okJson(
         JSONObject()
           .put("ok", true)
           .put("request_id", requestId)
           .put("timestamp_ms", nowMs)
-          .put("host_device", diag.toJson()),
+          .put("history", backend.getHostDeviceHistoryJson()),
+      )
+    }
+
+    // GET /api/v1/server/host-device
+    if (root == "server" && segments.size == 4 && segments[3] == "host-device") {
+      if (method != "GET") return methodNotAllowed(listOf("GET"), requestId, nowMs)
+      val force =
+        queryString.split('&').any { param ->
+          val kv = param.split('=', limit = 2)
+          (kv[0] == "refresh" || kv[0] == "force") &&
+            (kv.getOrNull(1) == "1" || kv.getOrNull(1).equals("true", ignoreCase = true))
+        }
+      val diag = backend.getHostDeviceDiagnostics(forceRefresh = force)
+      return okJson(
+        JSONObject()
+          .put("ok", true)
+          .put("request_id", requestId)
+          .put("timestamp_ms", nowMs)
+          .put("host_device", diag.toJson())
+          .put("host_alerts", JSONArray(backend.currentSnapshot().hostAlerts.map { it.toJson() })),
       )
     }
 

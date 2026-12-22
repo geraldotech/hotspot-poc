@@ -1,17 +1,19 @@
 openapi: 3.0.3
 info:
   title: Galaxy Hotspot Manager REST API v1
-  version: "0.13"
+  version: "0.15"
   description: |
     Local IPv4-only HTTP/1.1 REST API v1 and same-origin Control Center Web UI embedded in Galaxy Hotspot
-    Manager (v0.13) for controlling native Samsung One UI Pause Sharing (3-dimension state, bounded 15s
-    verification, offline 202 allow-reconnect reconciliation), managing per-client recurring Access
-    Schedules (cross-midnight start-day windows, Android 14 exact/inexact alarm precision), querying
-    per-client telemetry/usage, managing custom device aliases, configuring baseline policies
-    (0 = unlimited, independent `pause_reasons` precedence), reading 30-day Room SQLite usage reports,
-    configuring DNS presets/custom IPv4/IPv6 servers, managing domain-blocking rules with guarded
-    opt-in enforcement backends (`CONFIG_ONLY`, `SAMSUNG_NATIVE_DNS`, opt-in `TEST_TUN_SHIZZY_PORT`),
-    reading host device battery/charging/temperature telemetry, and granting additive credits.
+    Manager (v0.15) for controlling native Samsung One UI Pause Sharing (3-dimension state, shared
+    `ClientAccessReducer` release reconciliation, bounded 15s verification, offline 202 allow-reconnect),
+    managing per-client recurring Access Schedules (cross-midnight start-day windows, Android 14
+    exact/inexact alarm precision), querying per-client telemetry/usage, managing custom device aliases,
+    configuring baseline policies (0 = unlimited, independent `pause_reasons` precedence), reading 30-day
+    Room SQLite usage reports, configuring DNS presets/custom IPv4/IPv6 servers, managing domain-blocking
+    rules with guarded opt-in enforcement backends (`CONFIG_ONLY`, `SAMSUNG_NATIVE_DNS`, opt-in
+    `TEST_TUN_SHIZZY_PORT` with `applied`/`active` aliases and `rollback_pending` tracking), reading
+    host device diagnostics/uptimes/alerts and on-demand 24h battery/temperature history
+    (`GET /api/v1/server/host-device/history`), and granting additive credits.
 
     The server is disabled by default, supports `HOTSPOT_ONLY`, `LOCALHOST_ONLY`,
     `SELECTED_INTERFACES`, `ALL_IPV4_INTERFACES` (`0.0.0.0`, IPv6 disabled), and `CUSTOM_ADDRESS`

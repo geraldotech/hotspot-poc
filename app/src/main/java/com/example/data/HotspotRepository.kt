@@ -54,13 +54,17 @@ import com.example.model.UpstreamMode
 import com.example.model.UserServiceState
 import com.example.model.defaultUnknownCapabilities
 import com.example.model.resolveEffectiveAccessDecision
+import com.example.policy.ClientAccessInput
+import com.example.policy.ClientAccessReducer
 import com.example.policy.HotspotPolicyBackend
 import com.example.policy.LimitEnforcementEvaluator
 import com.example.policy.OperationIdempotencyCache
+import com.example.policy.PendingActionDeliveryState
 import com.example.policy.PolicyMutationResult
 import com.example.policy.PolicyReconcileLogic
 import com.example.policy.ReconcileDecision
 import com.example.policy.ReconcileRetryTracker
+import com.example.policy.ReleaseOutcomeCode
 import com.example.policy.ScheduleMutationResult
 import com.example.reporting.ClientUsageReport
 import com.example.reporting.UsageReportRepository
@@ -177,6 +181,13 @@ class HotspotRepository(
   private var currentEpochWasRestarted: Boolean = false
   @Volatile private var configuredEnforcementMode: LimitEnforcementMode = LimitEnforcementMode.AUTO
   @Volatile private var lastHostDeviceRefreshMs: Long = 0L
+  private val hostDeviceRefreshLock = Any()
+  private val hotspotUptimeTracker = com.example.device.HotspotUptimeTracker()
+  private val liveTrafficRateTracker = com.example.device.LiveTrafficRateTracker()
+  @Volatile private var lastObservedUpstreamMode: UpstreamMode? = null
+  @Volatile private var lastUpstreamChangeFrom: String? = null
+  @Volatile private var lastUpstreamChangeTo: String? = null
+  @Volatile private var lastUpstreamChangeAtMs: Long? = null
 
   private var lastLoggedHotspotState: HotspotRuntimeState? = null
   private var lastLoggedClientMacs: Set<String> = emptySet()
@@ -1504,6 +1515,8 @@ class HotspotRepository(
               ),
           )
         }
+        // Clear in-flight state BEFORE publishing the final client snapshot for this failure.
+        inFlightMacOps.remove(targetMac)
         rebuildClientsStateFromStores(returnAtMs)
         val updatedClient = _uiState.value.clients.firstOrNull { it.associationMac == targetMac }
         return PolicyMutationResult(
@@ -1578,32 +1591,69 @@ class HotspotRepository(
       }
 
       // Update durable pending native action accurately from observed verification outcome
+      val isOnlineReleaseUnverified =
+        !pause &&
+          outcome.operationStatus != OperationStatus.VERIFIED &&
+          outcome.enforcementVerdict == EnforcementVerdict.APPLIED_UNVERIFIED &&
+          outcome.wifiStayedConnected &&
+          outcome.platformConfirmedPaused != true
+
       val finalPersistedRecord =
         policyMutex.withLock {
           val latest = policyStore.getPolicy(targetMac) ?: persistedRecord
           if (latest.policyVersion == persistedRecord.policyVersion) {
             val confirmed = outcome.operationStatus == OperationStatus.VERIFIED
             val updated =
-              if (confirmed) {
-                ClientPolicyStore.clearPendingNativeAction(
-                  record = latest,
-                  confirmedAction = if (pause) "PAUSE" else "RESUME",
-                  attemptMs = outcome.observedAtMs,
-                )
-              } else if (!pause) {
-                ClientPolicyStore.markOfflineResumeOutcome(
-                  record = latest,
-                  confirmedActive = false,
-                  attemptMs = outcome.observedAtMs,
-                )
-              } else {
-                ClientPolicyStore.recordPendingActionAttempt(
-                  record = latest,
-                  attemptMs = outcome.observedAtMs,
-                  nextRetryAtMs = outcome.observedAtMs + PolicyReconcileLogic.RETRY_BACKOFF_1_MS,
-                  halted = false,
-                  opId = operationId,
-                )
+              when {
+                confirmed ->
+                  ClientPolicyStore.clearPendingNativeAction(
+                    record = latest,
+                    confirmedAction = if (pause) "PAUSE" else "RESUME",
+                    attemptMs = outcome.observedAtMs,
+                    opId = operationId,
+                  )
+                isOnlineReleaseUnverified ->
+                  // Online + successful invocation + unknown readback after bounded checks:
+                  // stop write intent/offline/retry metadata, retain durable unverified outcome evidence.
+                  ClientPolicyStore.markOnlineResumeAppliedUnverified(
+                    record = latest,
+                    attemptMs = outcome.observedAtMs,
+                    opId = operationId,
+                  )
+                !pause && !outcome.wifiStayedConnected ->
+                  ClientPolicyStore.markOfflineResumeOutcome(
+                    record = latest,
+                    confirmedActive = false,
+                    attemptMs = outcome.observedAtMs,
+                  )
+                !pause && outcome.platformConfirmedPaused == true ->
+                  ClientPolicyStore.recordPendingActionAttempt(
+                    record = latest,
+                    attemptMs = outcome.observedAtMs,
+                    nextRetryAtMs = null,
+                    halted = true,
+                    opId = operationId,
+                    deliveryState = PendingActionDeliveryState.FAILED,
+                  ).copy(
+                    lastReleaseOutcome = ReleaseOutcomeCode.STILL_PAUSED,
+                    lastReleaseOutcomeAtMs = outcome.observedAtMs,
+                    lastReleaseOpId = operationId,
+                    lastReleasePolicyVersion = latest.policyVersion,
+                  )
+                !pause ->
+                  ClientPolicyStore.markOfflineResumeOutcome(
+                    record = latest,
+                    confirmedActive = false,
+                    attemptMs = outcome.observedAtMs,
+                  )
+                else ->
+                  ClientPolicyStore.recordPendingActionAttempt(
+                    record = latest,
+                    attemptMs = outcome.observedAtMs,
+                    nextRetryAtMs = outcome.observedAtMs + PolicyReconcileLogic.RETRY_BACKOFF_1_MS,
+                    halted = false,
+                    opId = operationId,
+                  )
               }
             policyStore.upsertPolicy(updated)
             updated
@@ -1632,6 +1682,7 @@ class HotspotRepository(
         when {
           outcome.operationStatus == OperationStatus.VERIFIED && pause -> "PAUSE_CONFIRMED"
           outcome.operationStatus == OperationStatus.VERIFIED && !pause -> "RESUME_CONFIRMED"
+          isOnlineReleaseUnverified -> "RESUME_APPLIED_UNVERIFIED"
           outcome.enforcementVerdict == EnforcementVerdict.APPLIED_UNVERIFIED && pause -> "PAUSE_PENDING"
           outcome.enforcementVerdict == EnforcementVerdict.APPLIED_UNVERIFIED && !pause -> "RESUME_PENDING"
           pause -> "PAUSE_FAILED"
@@ -1654,9 +1705,13 @@ class HotspotRepository(
       )
 
       val invokeSummary =
-        "$actionName via $methodInvoked($macPassed) ret=$returnVal [pre=$prePaused postCall=$postPaused finalSample=${outcome.platformConfirmedPaused}] -> ${outcome.summary}"
-      if (outcome.enforcementVerdict == EnforcementVerdict.APPLIED_UNVERIFIED) {
-        pendingPauseDeadlineByMac[targetMac] = pause to (System.currentTimeMillis() + PAUSE_VERIFY_TIMEOUT_MS)
+        if (isOnlineReleaseUnverified) {
+          "Allowed by policy — $methodInvoked($macPassed) returned ok; native pause bit unavailable after bounded checks."
+        } else {
+          "$actionName via $methodInvoked($macPassed) ret=$returnVal [pre=$prePaused postCall=$postPaused finalSample=${outcome.platformConfirmedPaused}] -> ${outcome.summary}"
+        }
+      if (outcome.enforcementVerdict == EnforcementVerdict.APPLIED_UNVERIFIED && pause) {
+        pendingPauseDeadlineByMac[targetMac] = true to (System.currentTimeMillis() + PAUSE_VERIFY_TIMEOUT_MS)
       } else {
         pendingPauseDeadlineByMac.remove(targetMac)
       }
@@ -1664,7 +1719,9 @@ class HotspotRepository(
 
       _uiState.update { s ->
         s.copy(
-          lastOperation = "$actionName -> ${outcome.enforcementVerdict.label}",
+          lastOperation =
+            if (isOnlineReleaseUnverified) "Allowed by policy (native state unavailable)"
+            else "$actionName -> ${outcome.enforcementVerdict.label}",
           lastException =
             if (outcome.enforcementVerdict == EnforcementVerdict.NOT_ENFORCED || outcome.operationStatus == OperationStatus.FAILED) {
               invokeSummary
@@ -1705,6 +1762,8 @@ class HotspotRepository(
       } else {
         lastObservedPausedByMac.remove(targetMac)
       }
+      // Clear in-flight state BEFORE rebuilding the final client snapshot so UI/REST see operation_in_flight=false.
+      inFlightMacOps.remove(targetMac)
       rebuildClientsStateFromStores(
         nowMs = outcome.observedAtMs,
         observedPausedOverrideByMac = lastObservedPausedByMac.toMap(),
@@ -1722,8 +1781,8 @@ class HotspotRepository(
           else -> 502
         }
       val overallOk = isVerified || isAppliedUnverified
-      val nextRetryMs =
-        if (isAppliedUnverified) System.currentTimeMillis() + 10_000L else null
+      // Never advertise a fictitious retry timestamp for observation-only completed online writes.
+      val nextRetryMs: Long? = null
       val nativeVerifWire =
         when {
           outcome.finalState == PauseObservedState.PAUSED_VERIFIED -> NativeEnforcementState.CONFIRMED_PAUSED.wireName
@@ -2788,6 +2847,40 @@ class HotspotRepository(
         previousState.capabilities
       }
 
+    val elapsedNowMs = runCatching { android.os.SystemClock.elapsedRealtime() }.getOrDefault(nowMs)
+    val uptimeSnap = hotspotUptimeTracker.observe(snapshot.hotspotState, elapsedNowMs)
+    val rateSnap =
+      liveTrafficRateTracker.observe(
+        samples =
+          mergedClients.filter { it.isCurrentlyAssociated }.map { c ->
+            com.example.device.LiveTrafficRateTracker.ClientCounterSample(
+              mac = c.associationMac,
+              rxBytes = c.rxBytes,
+              txBytes = c.txBytes,
+              totalBytes = c.totalBytes,
+              source = c.telemetrySource,
+            )
+          },
+        elapsedMs = elapsedNowMs,
+      )
+    val prevUp = lastObservedUpstreamMode
+    if (prevUp != null && prevUp != snapshot.upstreamMode) {
+      lastUpstreamChangeFrom = prevUp.label
+      lastUpstreamChangeTo = snapshot.upstreamMode.label
+      lastUpstreamChangeAtMs = nowMs
+    }
+    lastObservedUpstreamMode = snapshot.upstreamMode
+
+    val hostSnapNow = _uiState.value.hostDevice
+    val alertsNow =
+      hostDeviceMonitor.evaluateAlerts(
+        diag = hostSnapNow,
+        nowMs = nowMs,
+        hotspotSnapshotAgeMs = 0L,
+        hotspotRunning = snapshot.hotspotState == HotspotRuntimeState.RUNNING,
+        shizukuConnected = _uiState.value.shizukuStatus == ShizukuStatus.AUTHORIZED_CONNECTED,
+      )
+
     _uiState.update { state ->
       val updatedPauseInv =
         if (snapshot.trafficCallbackStatus.isNotBlank()) {
@@ -2806,6 +2899,15 @@ class HotspotRepository(
         upstreamMode = snapshot.upstreamMode,
         lastCallbackAtMs = snapshot.lastCallbackAtMs.takeIf { it > 0L } ?: state.lastCallbackAtMs,
         capabilities = updatedCaps,
+        hotspotUptimeMs = uptimeSnap.uptimeMs,
+        hotspotUptimeProvenance = uptimeSnap.provenance,
+        hotspotUptimeStale = uptimeSnap.stale,
+        lastSnapshotAtMs = nowMs,
+        lastUpstreamChangeFrom = lastUpstreamChangeFrom,
+        lastUpstreamChangeTo = lastUpstreamChangeTo,
+        lastUpstreamChangeAtMs = lastUpstreamChangeAtMs,
+        liveTrafficRate = rateSnap,
+        hostAlerts = alertsNow,
         softApConfig =
           snapshot.configSummary.copy(
             hasBackup = backup != null,
@@ -3209,8 +3311,12 @@ class HotspotRepository(
                 isCurrentlyAssociated = isAssociated,
                 nowMs = nowMs,
               )
+            val isDrainableDelivery =
+              nextRecord.pendingActionDeliveryState != PendingActionDeliveryState.DISPATCHED_UNVERIFIED &&
+                nextRecord.pendingActionDeliveryState != PendingActionDeliveryState.LEGACY_AMBIGUOUS &&
+                nextRecord.lastReleaseOutcome != ReleaseOutcomeCode.APPLIED_UNVERIFIED
             val hasPendingToDrain =
-              nextRecord.pendingNativeAction != null && !nextRecord.pendingActionHalted
+              nextRecord.pendingNativeAction != null && !nextRecord.pendingActionHalted && isDrainableDelivery
             if (nextRecord == existing && !hasPendingToDrain) {
               return@withLock null
             }
@@ -3259,12 +3365,16 @@ class HotspotRepository(
           )
         }
 
+        val isResumeDrainable =
+          updatedRecord.pendingActionDeliveryState != PendingActionDeliveryState.DISPATCHED_UNVERIFIED &&
+            updatedRecord.pendingActionDeliveryState != PendingActionDeliveryState.LEGACY_AMBIGUOUS &&
+            updatedRecord.lastReleaseOutcome != ReleaseOutcomeCode.APPLIED_UNVERIFIED
         val needPauseCall =
           (!wasPausedBefore && shouldBePausedNow) ||
             (shouldBePausedNow && updatedRecord.pendingNativeAction == "PAUSE" && !updatedRecord.pendingActionHalted)
         val needResumeCall =
           (wasPausedBefore && !shouldBePausedNow) ||
-            (!shouldBePausedNow && updatedRecord.pendingNativeAction == "RESUME" && !updatedRecord.pendingActionHalted)
+            (!shouldBePausedNow && updatedRecord.pendingNativeAction == "RESUME" && !updatedRecord.pendingActionHalted && isResumeDrainable)
         if ((needPauseCall || needResumeCall) &&
           _uiState.value.hotspotState == HotspotRuntimeState.RUNNING
         ) {
@@ -3704,14 +3814,19 @@ class HotspotRepository(
     val pendingResumes =
       policies.values.filter {
         !resolveEffectiveAccessDecision(it).isPaused &&
-          (it.offlineResumePending || it.pendingNativeAction == "RESUME")
+          (it.offlineResumePending ||
+            it.pendingNativeAction == "RESUME" ||
+            it.pendingActionDeliveryState == PendingActionDeliveryState.LEGACY_AMBIGUOUS)
       }
 
     if (activePausedPolicies.isEmpty() && pendingResumes.isEmpty()) return null
 
     if (hotspotState != HotspotRuntimeState.RUNNING) {
-      val totalWaiting = activePausedPolicies.size + pendingResumes.size
-      return "Stored $totalWaiting policy intent(s); waiting for hotspot to run."
+      val totalWaiting = activePausedPolicies.size + pendingResumes.count {
+        it.pendingActionDeliveryState != PendingActionDeliveryState.DISPATCHED_UNVERIFIED &&
+          it.pendingActionDeliveryState != PendingActionDeliveryState.LEGACY_AMBIGUOUS
+      }
+      return if (totalWaiting > 0) "Stored $totalWaiting policy intent(s); waiting for hotspot to run." else null
     }
 
     val liveMap = liveClients.associateBy { it.mac.lowercase(Locale.US) }
@@ -3728,14 +3843,17 @@ class HotspotRepository(
       try {
         val opGen = currentOpGeneration(pol.mac)
 
-        // Clear pending resume flag immediately when live telemetry confirms sharing is ACTIVE
+        // Clear matching pending/legacy resume flags immediately when fresh live telemetry confirms ACTIVE (even if halted)
         val initialDecision = resolveEffectiveAccessDecision(pol)
-        if (!initialDecision.isPaused && (pol.offlineResumePending || pol.pendingNativeAction == "RESUME") && live.isPaused == false) {
+        if (!initialDecision.isPaused &&
+          (pol.offlineResumePending ||
+            pol.pendingNativeAction == "RESUME" ||
+            pol.pendingActionDeliveryState == PendingActionDeliveryState.LEGACY_AMBIGUOUS) &&
+          live.isPaused == false
+        ) {
           policyMutex.withLock {
             val latest = policyStore.getPolicy(pol.mac)
-            if (latest != null && !resolveEffectiveAccessDecision(latest).isPaused &&
-              (latest.offlineResumePending || latest.pendingNativeAction == "RESUME")
-            ) {
+            if (latest != null && !resolveEffectiveAccessDecision(latest).isPaused) {
               policyStore.upsertPolicy(ClientPolicyStore.clearPendingNativeAction(latest, confirmedAction = "RESUME", attemptMs = nowMs))
             }
           }
@@ -3800,20 +3918,28 @@ class HotspotRepository(
               }
             }
             val desiredPause = resolveEffectiveAccessDecision(pol).isPaused
+            val shouldRecordResumeFailed = !desiredPause && live.isPaused == true
             autoPauseOutcomeByMac[pol.mac] =
-              OperationStatus.FAILED to
-                if (desiredPause) {
-                  "Auto-pause halted after ${decision.attempts} attempts for v${pol.policyVersion}: platform telemetry still reports paused=false."
-                } else {
-                  "Could not confirm native release after ${decision.attempts} attempts for v${pol.policyVersion}; use Samsung Hotspot Pause Sharing UI if traffic stays blocked."
-                }
-            usageReportRepository?.recordLifecycleEvent(
-              mac = pol.mac,
-              eventType = if (desiredPause) "PAUSE_FAILED" else "RESUME_FAILED",
-              upstreamMode = _uiState.value.upstreamMode,
-              note = "circuit_breaker halted after ${decision.attempts} attempts v=${pol.policyVersion}",
-              timestampMs = nowMs,
-            )
+              if (desiredPause || shouldRecordResumeFailed) {
+                OperationStatus.FAILED to
+                  if (desiredPause) {
+                    "Auto-pause halted after ${decision.attempts} attempts for v${pol.policyVersion}: platform telemetry still reports paused=false."
+                  } else {
+                    "Could not confirm native release after ${decision.attempts} attempts for v${pol.policyVersion}; platform telemetry still reports paused=true."
+                  }
+              } else {
+                OperationStatus.APPLIED to
+                  "Allowed by policy — no further automatic release retries (native pause bit unavailable)."
+              }
+            if (desiredPause || shouldRecordResumeFailed) {
+              usageReportRepository?.recordLifecycleEvent(
+                mac = pol.mac,
+                eventType = if (desiredPause) "PAUSE_FAILED" else "RESUME_FAILED",
+                upstreamMode = _uiState.value.upstreamMode,
+                note = "circuit_breaker halted after ${decision.attempts} attempts v=${pol.policyVersion} livePaused=${live.isPaused}",
+                timestampMs = nowMs,
+              )
+            }
             logger.logInfo(
               "POLICY_ENFORCE",
               "Reconcile CIRCUIT_BREAKER mac=${pol.mac} desiredPaused=$desiredPause v=${pol.policyVersion} halted after ${decision.attempts} attempts (platformPaused=${live.isPaused})",
@@ -4050,27 +4176,42 @@ class HotspotRepository(
               }
               ok -> {
                 nativeApiStatusByMac[pol.mac] = NativeApiCallStatus.CALL_SUCCEEDED
+                val isContradictionPaused = postPaused == true
                 policyMutex.withLock {
                   policyStore.getPolicy(pol.mac)?.let { latest ->
                     if (latest.policyVersion == pol.policyVersion) {
-                      policyStore.upsertPolicy(
-                        ClientPolicyStore.recordPendingActionAttempt(
-                          latest,
-                          returnAtMs,
-                          returnAtMs + PolicyReconcileLogic.RETRY_BACKOFF_1_MS,
-                          halted = false,
-                          opId = recOpId,
-                        )
-                      )
+                      val updatedRec =
+                        if (isContradictionPaused) {
+                          ClientPolicyStore.recordPendingActionAttempt(
+                            latest,
+                            returnAtMs,
+                            returnAtMs + PolicyReconcileLogic.RETRY_BACKOFF_1_MS,
+                            halted = false,
+                            opId = recOpId,
+                            deliveryState = PendingActionDeliveryState.FAILED,
+                          )
+                        } else {
+                          // Online + call succeeded + null readback: stop write retries, preserve unverified evidence.
+                          ClientPolicyStore.markOnlineResumeAppliedUnverified(
+                            record = latest,
+                            attemptMs = returnAtMs,
+                            opId = recOpId,
+                          )
+                        }
+                      policyStore.upsertPolicy(updatedRec)
                     }
                   }
                 }
                 autoPauseOutcomeByMac[pol.mac] =
                   OperationStatus.APPLIED to
-                    "Resume attempt ${decision.nextTracker.attempts}/${PolicyReconcileLogic.MAX_AUTO_PAUSE_ATTEMPTS_PER_VERSION} via $method($macPassed) returned ok, postCallPaused=$postPaused"
+                    if (isContradictionPaused) {
+                      "Still paused on Samsung after resume via $method($macPassed)."
+                    } else {
+                      "Allowed by policy — $method($macPassed) returned ok; native pause bit unavailable."
+                    }
                 usageReportRepository?.recordLifecycleEvent(
                   mac = pol.mac,
-                  eventType = "RESUME_PENDING",
+                  eventType = if (isContradictionPaused) "RESUME_FAILED" else "RESUME_APPLIED_UNVERIFIED",
                   upstreamMode = _uiState.value.upstreamMode,
                   note = "opId=$recOpId reconcile postCallPaused=$postPaused",
                   timestampMs = returnAtMs,
@@ -4184,14 +4325,19 @@ class HotspotRepository(
       val activeDeadline = pendingPauseDeadlineByMac[mac]
       val deadlineExpired = activeDeadline != null && nowEvalMs > activeDeadline.second
       if (deadlineExpired) {
-        val expectedLabel = if (activeDeadline!!.first) "Pause" else "Resume"
+        val expectedPause = activeDeadline!!.first
         pendingPauseDeadlineByMac.remove(mac)
         autoPauseOutcomeByMac[mac] =
           OperationStatus.APPLIED to
-            if (!isAssociated) {
-              "$expectedLabel intent saved offline; awaiting client reconnection for native confirmation."
-            } else {
-              "$expectedLabel command sent, awaiting confirmation in Samsung Hotspot Pause Sharing UI."
+            when {
+              !isAssociated && expectedPause ->
+                "Pause intent saved offline; awaiting client reconnection for native confirmation."
+              !isAssociated ->
+                "Release intent saved offline; awaiting client reconnection for native confirmation."
+              expectedPause ->
+                "Pause command sent, awaiting confirmation in Samsung Hotspot Pause Sharing UI."
+              else ->
+                "Allowed by policy — native pause bit unavailable after bounded checks."
             }
       }
 
@@ -4274,7 +4420,10 @@ class HotspotRepository(
             EnforcementVerdict.NOT_ENFORCED
           desiredSharing == SharingAuthState.PAUSED && (apiStatus == NativeApiCallStatus.CALL_SUCCEEDED || polRec != null) ->
             EnforcementVerdict.APPLIED_UNVERIFIED
-          desiredSharing == SharingAuthState.ACTIVE && (apiStatus == NativeApiCallStatus.CALL_SUCCEEDED || polRec?.offlineResumePending == true) ->
+          desiredSharing == SharingAuthState.ACTIVE &&
+            (apiStatus == NativeApiCallStatus.CALL_SUCCEEDED ||
+              polRec?.offlineResumePending == true ||
+              polRec?.lastReleaseOutcome == ReleaseOutcomeCode.APPLIED_UNVERIFIED) ->
             EnforcementVerdict.APPLIED_UNVERIFIED
           else -> EnforcementVerdict.NOT_REQUESTED
         }
@@ -4318,33 +4467,31 @@ class HotspotRepository(
           ?: prevRec?.label
           ?: defaultLabel(mac)
 
-      val operationalStatus =
-        when {
-          inFlightMacOps.contains(mac) || (activeDeadline != null && !deadlineExpired && isAssociated) ->
-            if (desiredSharing == SharingAuthState.PAUSED || activeDeadline?.first == true) {
-              ClientOperationalStatus.PAUSE_REQUESTED
-            } else {
-              ClientOperationalStatus.RESUME_REQUESTED
-            }
-          desiredSharing == SharingAuthState.ACTIVE && pauseState == PauseObservedState.PAUSED_VERIFIED ->
-            ClientOperationalStatus.FAILED
-          apiStatus == NativeApiCallStatus.PERMISSION_DENIED ||
-            apiStatus == NativeApiCallStatus.CALL_FAILED ||
-            apiStatus == NativeApiCallStatus.UNAVAILABLE ||
-            verdict == EnforcementVerdict.FAILED ||
-            verdict == EnforcementVerdict.NOT_ENFORCED ||
-            verdict == EnforcementVerdict.UNSUPPORTED -> ClientOperationalStatus.FAILED
-          pauseState == PauseObservedState.PAUSED_VERIFIED ->
-            ClientOperationalStatus.PAUSE_APPLIED_VERIFIED
-          pauseState == PauseObservedState.SHARING_ACTIVE && desiredSharing == SharingAuthState.ACTIVE ->
-            ClientOperationalStatus.ACTIVE
-          desiredSharing == SharingAuthState.PAUSED ->
-            ClientOperationalStatus.PAUSED
-          desiredSharing == SharingAuthState.ACTIVE &&
-            (polRec?.offlineResumePending == true || polRec?.pendingNativeAction == "RESUME" || apiStatus == NativeApiCallStatus.CALL_SUCCEEDED) ->
-            ClientOperationalStatus.UNKNOWN
-          else -> ClientOperationalStatus.UNKNOWN
-        }
+      val opInFlight = inFlightMacOps.contains(mac) || (activeDeadline != null && !deadlineExpired && isAssociated)
+      val opInFlightPause = desiredSharing == SharingAuthState.PAUSED || activeDeadline?.first == true
+      val accessPresentation =
+        ClientAccessReducer.reduce(
+          ClientAccessInput(
+            isAssociated = isAssociated,
+            desiredSharing = desiredSharing,
+            pauseReasons = polRec?.effectivePauseReasons ?: emptySet(),
+            operationInFlight = opInFlight,
+            inFlightDirectionPause = opInFlightPause,
+            apiStatus = apiStatus,
+            pauseState = pauseState,
+            enforcementVerdict = verdict,
+            operationStatus = pauseOpStatus,
+            offlineResumePending = polRec?.offlineResumePending ?: false,
+            pendingNativeAction = polRec?.pendingNativeAction,
+            pendingActionDeliveryState = polRec?.pendingActionDeliveryState,
+            pendingActionHalted = polRec?.pendingActionHalted ?: false,
+            pendingActionReason = polRec?.pendingActionReason,
+            lastReleaseOutcome = polRec?.lastReleaseOutcome,
+            canInvokePause = canInvokeNativePause(),
+            customFailureNote = autoOutcome?.second?.takeIf { it.isNotBlank() },
+          )
+        )
+      val operationalStatus = accessPresentation.operationalStatus
 
       val schedSummary =
         ClientScheduleSummary(
@@ -4415,6 +4562,11 @@ class HotspotRepository(
         pendingActionHalted = polRec?.pendingActionHalted ?: false,
         pendingActionAttempts = polRec?.pendingActionAttempts ?: 0,
         pendingActionReason = polRec?.pendingActionReason,
+        pendingActionDeliveryState = polRec?.pendingActionDeliveryState,
+        lastReleaseOutcome = polRec?.lastReleaseOutcome,
+        lastReleaseOutcomeAtMs = polRec?.lastReleaseOutcomeAtMs,
+        operationInFlight = opInFlight,
+        accessPresentation = accessPresentation,
       )
     }
   }
@@ -4471,11 +4623,31 @@ class HotspotRepository(
     if (!forceRefresh && lastHostDeviceRefreshMs > 0L && (nowMs - lastHostDeviceRefreshMs) < HOST_DEVICE_REFRESH_INTERVAL_MS) {
       return current
     }
-    lastHostDeviceRefreshMs = nowMs
-    val snap = hostDeviceMonitor.snapshot(nowMs)
-    _uiState.update { it.copy(hostDevice = snap) }
-    return snap
+    return synchronized(hostDeviceRefreshLock) {
+      val checkNowMs = System.currentTimeMillis()
+      val latest = _uiState.value.hostDevice
+      if (!forceRefresh && lastHostDeviceRefreshMs > 0L && (checkNowMs - lastHostDeviceRefreshMs) < HOST_DEVICE_REFRESH_INTERVAL_MS) {
+        return@synchronized latest
+      }
+      lastHostDeviceRefreshMs = checkNowMs
+      val snap = hostDeviceMonitor.snapshot(checkNowMs)
+      val curState = _uiState.value
+      val snapshotAgeMs = curState.lastSnapshotAtMs?.let { (checkNowMs - it).coerceAtLeast(0L) }
+      val alerts =
+        hostDeviceMonitor.evaluateAlerts(
+          diag = snap,
+          nowMs = checkNowMs,
+          hotspotSnapshotAgeMs = snapshotAgeMs,
+          hotspotRunning = curState.hotspotState == HotspotRuntimeState.RUNNING,
+          shizukuConnected = curState.shizukuStatus == ShizukuStatus.AUTHORIZED_CONNECTED,
+        )
+      _uiState.update { it.copy(hostDevice = snap, hostAlerts = alerts) }
+      snap
+    }
   }
+
+  override fun getHostDeviceHistoryJson(): org.json.JSONObject =
+    hostDeviceMonitor.historyBuffer.toJson()
 
   override fun getDnsDomainState(): DnsDomainUiState = dnsDomainController.currentState()
 

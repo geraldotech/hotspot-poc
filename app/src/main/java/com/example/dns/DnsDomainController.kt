@@ -126,32 +126,47 @@ class DnsDomainController(
       val persisted = store.loadState()
       filterEngine.eventLoggingOptIn = persisted.eventLoggingOptIn
       val snap = filterEngine.replaceAllRules(persisted.globalBlockingEnabled, persisted.rules)
+      var rollbackStillPending = false
+      var rollbackReason: String? = null
       if (persisted.rollbackPending) {
-        logger.logInfo("DNS_ROLLBACK", "Recovering pending Test Network rollback from previous session.")
-        val rollbackRes = runCatching { bridge.setPreferTestNetworks(false) }.getOrElse { Result.failure(it) }
-        if (rollbackRes.isSuccess) {
-          store.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+        val restoreTarget = persisted.previousPreferTestNetworks
+        if (restoreTarget == null) {
+          rollbackStillPending = true
+          rollbackReason = "Rollback pending: prior preferTestNetworks value is unknown; refusing blind reset to false."
+          logger.logInfo("DNS_ROLLBACK_ERROR", rollbackReason)
+          store.saveRollbackJournal(pending = true, previousPreferTestNetworks = null)
         } else {
-          logger.logInfo(
-            "DNS_ROLLBACK_ERROR",
-            "Rollback failed; keeping rollback journal pending: ${rollbackRes.exceptionOrNull()?.message ?: "unknown"}",
-          )
-          store.saveRollbackJournal(pending = true, previousPreferTestNetworks = persisted.previousPreferTestNetworks)
+          logger.logInfo("DNS_ROLLBACK", "Recovering pending Test Network rollback to previousPreferTestNetworks=$restoreTarget.")
+          val rollbackRes = runCatching { bridge.setPreferTestNetworks(restoreTarget) }.getOrElse { Result.failure(it) }
+          if (rollbackRes.isSuccess) {
+            store.saveRollbackJournal(pending = false, previousPreferTestNetworks = null)
+          } else {
+            rollbackStillPending = true
+            rollbackReason = "Rollback pending: failed to restore preferTestNetworks=$restoreTarget (${rollbackRes.exceptionOrNull()?.message ?: "unknown"})."
+            logger.logInfo("DNS_ROLLBACK_ERROR", rollbackReason)
+            store.saveRollbackJournal(pending = true, previousPreferTestNetworks = restoreTarget)
+          }
         }
       }
       val cap = probeCapabilitiesInternal()
       val initialStatus =
-        if (persisted.enforcementMode == DomainEnforcementMode.CONFIG_ONLY) {
-          configOnlyBackend.activate(persisted.dnsSettings, snap.rules).status
-        } else {
-          DomainEnforcementStatus(
-            configuredMode = persisted.enforcementMode,
-            effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
-            state = DomainEnforcementState.NOT_ENFORCED,
-            active = false,
-            reasonCode = "STARTUP_SAFE_DEFAULT",
-            summary = "Configured — not enforced. Experimental routing is never auto-started at launch.",
-          )
+        when {
+          rollbackStillPending -> {
+            val msg = rollbackReason ?: "Rollback pending from previous session."
+            coordinator.setRollbackPendingStatus(msg)
+            coordinator.currentStatus().copy(configuredMode = persisted.enforcementMode)
+          }
+          persisted.enforcementMode == DomainEnforcementMode.CONFIG_ONLY ->
+            configOnlyBackend.activate(persisted.dnsSettings, snap.rules).status
+          else ->
+            DomainEnforcementStatus(
+              configuredMode = persisted.enforcementMode,
+              effectiveBackend = DomainEnforcementMode.CONFIG_ONLY,
+              state = DomainEnforcementState.NOT_ENFORCED,
+              active = false,
+              reasonCode = "STARTUP_SAFE_DEFAULT",
+              summary = "Configured — not enforced. Experimental routing is never auto-started at launch.",
+            )
         }
       updateStateLocked(
         state.copy(
@@ -389,10 +404,17 @@ class DnsDomainController(
       }
 
     opMutex.withLock {
+      val updatedStatus =
+        if (target == DnsTestTarget.HOST_RESOLVER) {
+          // Host resolver lookups never prove or overwrite active hotspot backend enforcement status.
+          state.enforcementStatus
+        } else {
+          state.enforcementStatus.copy(lastCheckedAtMs = res.checkedAtMs)
+        }
       updateStateLocked(
         state.copy(
           lastDnsTest = res,
-          enforcementStatus = coordinator.currentStatus().copy(lastCheckedAtMs = res.checkedAtMs),
+          enforcementStatus = updatedStatus,
         ),
       )
     }
@@ -750,6 +772,13 @@ class DnsDomainController(
       setPreferTestNetworksSupported = obj.optBoolean("setPreferTestNetworksSupported", false),
       startStopTetheringSupported = obj.optBoolean("startStopTetheringSupported", false),
       pauseReadbackAvailableInTestMode = obj.optBoolean("pauseReadbackAvailableInTestMode", false),
+      canReceiveTetheredQueries = obj.optBoolean("canReceiveTetheredQueries", false),
+      canReplyToClients = obj.optBoolean("canReplyToClients", false),
+      canForwardAllowedQueries = obj.optBoolean("canForwardAllowedQueries", false),
+      canAttributeClients = obj.optBoolean("canAttributeClients", false),
+      canSafelyTearDown = obj.optBoolean("canSafelyTearDown", false),
+      missingPrerequisite = obj.optString("missingPrerequisite", "").takeIf { it.isNotBlank() && it != "null" },
+      checkedLocation = obj.optString("checkedLocation", "").takeIf { it.isNotBlank() && it != "null" },
       upstreamMode = obj.optString("upstreamMode", upstreamModeProvider()),
       upstreamInterfaces = jsonStringList("upstreamInterfaces"),
       downstreamInterface = obj.optString("downstreamInterface", "").takeIf { it.isNotBlank() && it != "null" },

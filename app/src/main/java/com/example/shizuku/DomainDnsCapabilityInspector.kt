@@ -179,18 +179,22 @@ object DomainDnsCapabilityInspector {
         } == true
       }.getOrDefault(false)
 
-    // No assumed Samsung native setter unless verified on device
-    val samsungNativeDnsSupported = semWifiDnsMethods.any {
-      it.contains("set", ignoreCase = true) && (it.contains("dns", ignoreCase = true) || it.contains("domain", ignoreCase = true))
-    }
+    // Never mark Samsung native DNS setter supported from method-name substring matching alone.
+    val candidateSetterMethods =
+      semWifiDnsMethods.filter {
+        it.contains("set", ignoreCase = true) && (it.contains("dns", ignoreCase = true) || it.contains("domain", ignoreCase = true))
+      }
+    val samsungNativeDnsSupported = false
 
     val tailscaleActive = tailscaleIfaces.isNotEmpty() || vpnActiveViaCm
 
-    if (!samsungNativeDnsSupported) {
+    if (candidateSetterMethods.isNotEmpty()) {
+      notes.add("Candidate Samsung method name(s) observed (${candidateSetterMethods.joinToString(", ")}), but unverified and not authorized as a live DNS/domain setter.")
+    } else {
       notes.add("No authorized Samsung SemWifiManager DNS/domain enforcement setter discovered.")
     }
     if (testNetworkSupported && setPreferTestNetworksSupported) {
-      notes.add("TestNetworkManager + TetheringManager.setPreferTestNetworks present (uid=$execUid, TETHER_PRIVILEGED=$hasTetherPrivileged, MANAGE_TEST_NETWORKS=$hasManageTestNetworks); requires explicit opt-in & downstream restart.")
+      notes.add("TestNetworkManager + TetheringManager.setPreferTestNetworks present (uid=$execUid, TETHER_PRIVILEGED=$hasTetherPrivileged, MANAGE_TEST_NETWORKS=$hasManageTestNetworks); requires explicit opt-in, prior-state readback, and downstream restart.")
     } else {
       notes.add("Test Network TUN prerequisites missing in current UID=$execUid (testNetMgr=${testNetMgr != null}, setPreferTestNetworks=$setPreferTestNetworksSupported).")
     }
@@ -201,12 +205,25 @@ object DomainDnsCapabilityInspector {
       notes.add("Upstream is WIFI_SHARING; Samsung mobile-data quotas and Test Network upstream routing may behave differently from CELLULAR.")
     }
 
+    val checkedLocation = "SemWifiManager/ISemWifiManager (sem_wifi), TetheringManager (tethering), TestNetworkManager (test_network)"
+    val missingPrerequisite =
+      when {
+        !testNetworkSupported || !setPreferTestNetworksSupported ->
+          "No authorized transparent DNS interception hook for tethered clients in UID $execUid (requires verified OEM setter or privileged TestApi datapath)."
+        tailscaleActive ->
+          "Active VPN/Tailscale detected; Test TUN refuses to disrupt external VPN routing."
+        else ->
+          "Verified TestNetworkManager TUN FD packet loop and prior preferTestNetworks readback are not yet verified on this device."
+      }
+
     val summary =
       when {
-        samsungNativeDnsSupported -> "Samsung native DNS/domain setter candidate discovered (unverified until client check)."
+        candidateSetterMethods.isNotEmpty() ->
+          "Candidate Samsung method names found, but unverified. No active hotspot DNS/domain enforcement hook proven; running in Config Only mode."
         testNetworkSupported && setPreferTestNetworksSupported ->
-          "No Samsung native DNS setter found. Experimental Test Network TUN prerequisites present (opt-in required)."
-        else -> "No supported hotspot DNS/domain enforcement backend found; running in Config Only mode."
+          "No Samsung native DNS setter found. Experimental Test Network TUN prerequisites present, but datapath is unverified and excluded from AUTO."
+        else ->
+          "No supported hotspot DNS/domain enforcement backend found; running in Config Only mode."
       }
 
     return JSONObject()
@@ -220,21 +237,49 @@ object DomainDnsCapabilityInspector {
       .put("setPreferTestNetworksSupported", setPreferTestNetworksSupported)
       .put("startStopTetheringSupported", startStopTetheringSupported)
       .put("pauseReadbackAvailableInTestMode", pauseReadbackAvailable)
+      .put("canReceiveTetheredQueries", false)
+      .put("canReplyToClients", false)
+      .put("canForwardAllowedQueries", true)
+      .put("canAttributeClients", false)
+      .put("canSafelyTearDown", false)
+      .put("missingPrerequisite", missingPrerequisite)
+      .put("checkedLocation", checkedLocation)
       .put("upstreamMode", upstreamMode)
       .put("upstreamInterfaces", JSONArray(upstreamIfaces.distinct()))
       .put("downstreamInterface", downstreamIface ?: JSONObject.NULL)
       .put("tailscaleActive", tailscaleActive)
       .put("tailscaleInterfaces", JSONArray(tailscaleIfaces.distinct()))
-      .put(
-        "recommendedBackend",
-        when {
-          samsungNativeDnsSupported -> "SAMSUNG_NATIVE_DNS"
-          testNetworkSupported && setPreferTestNetworksSupported -> "CONFIG_ONLY" // Never auto-select disruptive backend!
-          else -> "CONFIG_ONLY"
-        },
-      )
+      .put("recommendedBackend", "CONFIG_ONLY")
       .put("summary", summary)
       .put("notes", JSONArray(notes))
+      .toString()
+  }
+
+  @SuppressLint("WrongConstant", "PrivateApi")
+  fun readPreferTestNetworksJson(context: Context?): String {
+    val mgr =
+      runCatching { context?.getSystemService("tethering") }.getOrNull()
+        ?: return JSONObject()
+          .put("ok", false)
+          .put("preferTestNetworks", JSONObject.NULL)
+          .put("error", "TetheringManager service unavailable in current context.")
+          .toString()
+    val getterNames = listOf("getPreferTestNetworks", "isPreferTestNetworks", "shouldPreferTestNetworks")
+    for (name in getterNames) {
+      val method = mgr.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == 0 } ?: continue
+      val res = runCatching { method.invoke(mgr) }
+      if (res.isSuccess && res.getOrNull() is Boolean) {
+        return JSONObject()
+          .put("ok", true)
+          .put("preferTestNetworks", res.getOrNull() as Boolean)
+          .put("method", name)
+          .toString()
+      }
+    }
+    return JSONObject()
+      .put("ok", true)
+      .put("preferTestNetworks", JSONObject.NULL)
+      .put("note", "No readable getter for preferTestNetworks on TetheringManager.")
       .toString()
   }
 

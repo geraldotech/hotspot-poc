@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.15 (`versionCode = 15`, `versionName = "0.15"`)
+
+### Fixed & Added — Release Reconciliation, Host Diagnostics & Uptimes, DNS Contract & Local Relay
+- **Workstream 1 — Access / Release Reconciliation (`ClientAccessReducer.kt`, `ClientPolicyStore.kt`, `HotspotPolicyBackend.kt`, `HotspotRepository.kt`, `RestApiJsonMapper.kt`, `ClientsTab.kt`, `app.js`):**
+  - Added single shared `ClientAccessReducer` driving Compose, REST API v1, and Web dashboard so an online release that invoked `setWifiApClientDataPaused(mac, false)` cleanly with unreadable (`null`) readback resolves to **Allowed by policy / Pause access** with `attention_required = false`, `retry_release_allowed = false`, and `native_state_note = "Native state unavailable"`.
+  - Added additive delivery/outcome metadata (`pendingActionDeliveryState`, `lastReleaseOutcome`, `lastReleaseOutcomeAtMs`, `lastReleaseOpId`, `lastReleasePolicyVersion`, `operationInFlight`) with idempotent legacy v0.14 migration (`LEGACY_AMBIGUOUS`), stopped auto-retrying observation-only/legacy entries, cleared `inFlightMacOps` prior to rebuild, added monotonic `pollSeq` guard against stale web polls, and disabled conflicting actions while in-flight.
+- **Workstream 2 — Server & Host Diagnostics (`HostDeviceMonitor.kt`, `HostTelemetryTrackers.kt`, `EmbeddedRestServer.kt`, `HotspotRepository.kt`, `RestApiJsonMapper.kt`, `DnsDomainRestHandler.kt`, `ServerTab.kt`, `index.html`, `styles.css`, `app.js`):**
+  - Added three independent monotonic uptimes (**Device**, **Hotspot** with `EXACT`/`OBSERVED_FOR`/`UNKNOWN`/`UNAVAILABLE` provenance & stale gap marker, and **Server**), anchored locally in Web UI with 1-second visible display ticks and zero per-second HTTP calls.
+  - Added Device hardware/OS/One UI/RAM/storage, Power & Thermal (API 29+ guarded thermal status, power saver, interactive state), Connectivity & Live Traffic (`LiveTrafficRateTracker` client-perspective RX/TX or total-only rate with rebaseline on reset/source change/gap), Server Health (`ApiDayAggregator` local-day `/api/v1/` requests separating 4xx/5xx with midnight rollover & `partialCoverage`), deduplicated `HostAlertEvaluator` alerts with hysteresis & cooldown, and on-demand 24-hour battery/temp history (`GET /api/v1/server/host-device/history`, max 288 5-min buckets with preserved gaps).
+  - Renamed `"Refresh battery"` → `"Refresh host"` in Compose and Web; defaulted `GET /api/v1/server/host-device` to cached reads (`?refresh=1` forces refresh) with request coalescing.
+- **Workstream 3 — DNS Filtering Contract, Rollback Safety & Local Relay (`DnsConfigModels.kt`, `DomainDnsCapabilityInspector.kt`, `DomainEnforcementBackend.kt`, `DnsDomainController.kt`, `LocalDnsFilterServer.kt`, `DnsDomainRestHandler.kt`, `DnsDomainScreen.kt`, `app.js`):**
+  - Emitted identical `"active"` and `"applied"` boolean aliases alongside `rollback_pending`, `applied_generation_id`, and `backend_session_id` on `enforcement_status`, normalized once in Web via strict boolean helper `normalizeEnforcementActive(enf)`.
+  - Stopped claiming `samsungNativeDnsSupported = true` from method-name substring matching; added granular capability flags (`canReceiveTetheredQueries`, `canReplyToClients`, `canForwardAllowedQueries`, `canAttributeClients`, `canSafelyTearDown`, `missingPrerequisite`, `checkedLocation`).
+  - Failed closed on default `TestNetworkPlatformBridge.isDatapathReady()` and `readPreferTestNetworks()`; recorded and restored actual prior `preferTestNetworks` instead of assuming `false`; refused new activation while `rollbackPending` is true; routed coordinator updates/stop/recovery dynamically to the actual active backend; kept host DNS tests from overwriting enforcement status.
+  - Added bounded local UDP + RFC 7766 framed TCP DNS relay helper (`LocalDnsFilterServer`) wired directly to `DomainFilterEngine.evaluateDnsQuery`, returning RFC-valid `REFUSED` on blocked queries with zero upstream calls and preserving `SYSTEM` without silent substitution. Live tethered default-DNS enforcement remains honestly reported as **BLOCKED / NOT VERIFIED** on devices lacking an authorized transparent platform hook.
+
 ## v0.14 (`versionCode = 14`, `versionName = "0.14"`)
 
 ### Fixed — Scheduled Resume Reliability, Truthful Verification, 24-Hour Editor & DNS Honesty

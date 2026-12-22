@@ -810,6 +810,7 @@ class HotspotV06RestAndPolicyTest {
       testPrivilegedService = fake,
     )
     repo.runFullProbeAndSnapshot()
+    val initialVersion = repo.getPolicyRecord("aa:bb:cc:dd:ee:01")?.policyVersion ?: 0L
 
     val jobs = (1..6).map { idx ->
       async(Dispatchers.Default) {
@@ -824,7 +825,10 @@ class HotspotV06RestAndPolicyTest {
     assertTrue(results.all { it.ok })
     val stored = repo.getPolicyRecord("aa:bb:cc:dd:ee:01")
     assertNotNull(stored)
-    assertTrue(stored!!.policyVersion >= 6L)
+    val nonIdempotentCount =
+      results.count { it.reasonNote?.startsWith("Already paused and verified") != true }.toLong()
+    assertEquals(initialVersion + nonIdempotentCount, stored!!.policyVersion)
+    assertEquals(results.maxOf { it.policyVersion }, stored.policyVersion)
     repo.stop()
   }
 

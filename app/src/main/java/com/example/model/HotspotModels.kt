@@ -349,6 +349,11 @@ data class ClientPolicyRecord(
   val pendingActionNextRetryAtMs: Long? = null,
   val pendingActionHalted: Boolean = false,
   val pendingActionReason: String? = null,
+  val pendingActionDeliveryState: String? = null,
+  val lastReleaseOutcome: String? = null,
+  val lastReleaseOutcomeAtMs: Long? = null,
+  val lastReleaseOpId: String? = null,
+  val lastReleasePolicyVersion: Long? = null,
 ) {
   val effectivePauseReasons: Set<PauseReason>
     get() {
@@ -466,6 +471,11 @@ data class TestClient(
   val pendingActionHalted: Boolean = false,
   val pendingActionAttempts: Int = 0,
   val pendingActionReason: String? = null,
+  val pendingActionDeliveryState: String? = null,
+  val lastReleaseOutcome: String? = null,
+  val lastReleaseOutcomeAtMs: Long? = null,
+  val operationInFlight: Boolean = false,
+  val accessPresentation: com.example.policy.ClientAccessPresentation? = null,
 )
 
 data class SoftApConfigSummary(
@@ -758,9 +768,11 @@ data class RestServerUiState(
   val hotspotInterfaceName: String? = null,
   val availableInterfaces: List<DetectedNetworkInterface> = emptyList(),
   val startedAtMs: Long? = null,
+  val startedAtElapsedMs: Long? = null,
   val totalRequests: Long = 0L,
   val authFailures: Long = 0L,
   val rateLimitedCount: Long = 0L,
+  val apiDayStats: ApiDayStats = ApiDayStats(),
   val lastError: String? = null,
   val foregroundServiceActive: Boolean = false,
   val notificationPermissionMissing: Boolean = false,
@@ -792,6 +804,26 @@ data class RestServerUiState(
       }
     }
 }
+
+data class ApiDayStats(
+  val dayKey: String = "",
+  val timezoneId: String = java.util.TimeZone.getDefault().id,
+  val requestsToday: Long = 0L,
+  val errors4xxToday: Long = 0L,
+  val errors5xxToday: Long = 0L,
+  val partialCoverage: Boolean = false,
+)
+
+data class LiveTrafficRate(
+  val rxBytesPerSec: Long? = null,
+  val txBytesPerSec: Long? = null,
+  val totalBytesPerSec: Long? = null,
+  val directionLabel: String = "Client perspective (RX = download, TX = upload)",
+  val status: String = "UNAVAILABLE", // "LIVE" | "TOTAL_ONLY" | "REBASELINED" | "UNAVAILABLE"
+  val source: String? = null,
+  val sampleWindowMs: Long? = null,
+  val note: String = "Waiting for trustworthy directional client deltas.",
+)
 
 data class DefaultPolicySettings(
   val defaultQuotaMb: Long? = null,
@@ -832,6 +864,15 @@ data class HotspotUiState(
   val schedulesByMac: Map<String, List<ScheduleWindow>> = emptyMap(),
   val schedulePrecisionMode: SchedulePrecisionMode = SchedulePrecisionMode.INEXACT_FALLBACK,
   val exactAlarmPermissionGranted: Boolean = false,
+  val hotspotUptimeMs: Long? = null,
+  val hotspotUptimeProvenance: String = "UNAVAILABLE", // "EXACT" | "OBSERVED_FOR" | "UNKNOWN" | "UNAVAILABLE"
+  val hotspotUptimeStale: Boolean = false,
+  val lastSnapshotAtMs: Long? = null,
+  val lastUpstreamChangeFrom: String? = null,
+  val lastUpstreamChangeTo: String? = null,
+  val lastUpstreamChangeAtMs: Long? = null,
+  val liveTrafficRate: LiveTrafficRate = LiveTrafficRate(),
+  val hostAlerts: List<com.example.device.HostAlert> = emptyList(),
 ) {
   val canInvokePauseSharing: Boolean
     get() =

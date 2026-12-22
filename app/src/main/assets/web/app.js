@@ -13,6 +13,7 @@
   let aboutInfo = null;
   let modalAction = null;
   let busy = false;
+  let pollSeq = 0;
 
   let currentRoute = { view: 'home', mac: null };
   let activePairing = null;
@@ -36,6 +37,18 @@
   let domainRulesList = [];
   let domainEventsList = [];
   let hostDeviceData = null;
+  let hostUptimeAnchor = {
+    perfMs: 0,
+    deviceMs: null,
+    deviceBootApproxMs: null,
+    hotspotMs: null,
+    hotspotProv: 'UNAVAILABLE',
+    hotspotStale: false,
+    serverMs: null,
+    serverRunning: false,
+  };
+  let hostHistoryLoaded = false;
+  let hostHistoryLoading = false;
   let editRuleTarget = null;
   let scheduleModalList = [];
   let scheduleEditIndex = -1;
@@ -94,6 +107,43 @@
   const niceUp = (s) =>
     ({ CELLULAR: '4G / 5G', WIFI_SHARING: 'Wi-Fi Sharing', WIFI: 'Wi-Fi', MOBILE: '4G / 5G' }[s] ||
     display(s));
+
+  const formatDurationMs = (ms) => {
+    if (ms === null || ms === undefined || !Number.isFinite(Number(ms)) || Number(ms) < 0) return 'Unavailable';
+    const totalSec = Math.floor(Number(ms) / 1000);
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (days > 0) return `${days}d ${hours}h ${mins}m`;
+    if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
+    if (mins > 0) return `${mins}m ${secs}s`;
+    return `${secs}s`;
+  };
+
+  const fmtBytesPair = (avail, total) => {
+    if (avail === null || avail === undefined || total === null || total === undefined) return 'Unavailable';
+    const a = Number(avail);
+    const t = Number(total);
+    if (!Number.isFinite(a) || !Number.isFinite(t) || t <= 0) return 'Unavailable';
+    const used = Math.max(0, t - a);
+    return `${fmtBytes(a)} free / ${fmtBytes(t)} (${Math.round((used / t) * 100)}% used)`;
+  };
+
+  const fmtRate = (bps) => {
+    if (bps === null || bps === undefined || !Number.isFinite(Number(bps)) || Number(bps) < 0) return 'Unavailable';
+    const v = Number(bps);
+    if (v < 1024) return `${Math.round(v)} B/s`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(v >= 102400 ? 0 : 1)} KB/s`;
+    return `${(v / (1024 * 1024)).toFixed(2)} MB/s`;
+  };
+
+  const normalizeEnforcementActive = (enf) => {
+    if (!enf || typeof enf !== 'object') return false;
+    if (typeof enf.active === 'boolean') return enf.active;
+    if (typeof enf.applied === 'boolean') return enf.applied;
+    return false;
+  };
 
   const toast = (msg, error = false) => {
     const e = $('toast');
@@ -258,6 +308,17 @@
       pendingActionHalted: Boolean(c.pending_action_halted),
       pendingActionAttempts: Number(c.pending_action_attempts || 0),
       pendingActionReason: c.pending_action_reason ?? null,
+      pendingActionDeliveryState: c.pending_action_delivery_state ? String(c.pending_action_delivery_state).toUpperCase() : null,
+      lastReleaseOutcome: c.last_release_outcome ? String(c.last_release_outcome).toUpperCase() : null,
+      lastReleaseOutcomeAtMs: c.last_release_outcome_at_ms ?? null,
+      nativeApiCallStatus: String(c.native_api_call_status ?? 'NOT_REQUESTED').toUpperCase(),
+      releaseState: c.release_state ? String(c.release_state).toUpperCase() : null,
+      retryReleaseAllowed: typeof c.retry_release_allowed === 'boolean' ? c.retry_release_allowed : null,
+      operationInFlight: c.operation_in_flight === true,
+      attentionRequired: typeof c.attention_required === 'boolean' ? c.attention_required : null,
+      actionLabel: c.action_label ?? null,
+      actionOp: c.action_op ?? null,
+      nativeStateNote: c.native_state_note ?? null,
       enforcement: c.enforcement_status ?? c.enforcement ?? 'NOT_REQUESTED',
       connectivityVerified: c.connectivity_verified ?? 'UNKNOWN',
       policyVersion: Number(c.policy_version || 1),
@@ -304,9 +365,26 @@
     const hasAdmin = reasons.includes('ADMIN_HOLD');
     const online = c.association === 'ONLINE' || c.connected === true;
     const isPausedDesired = c.desiredAccess === 'PAUSE' || c.desiredState === 'PAUSED' || reasons.length > 0;
-    const nativeFailed = c.nativeEnforcement === 'CALL_FAILED' || c.enforcement === 'FAILED' || c.observedNativeState === 'NATIVE_NOT_PAUSED';
+    const apiStatus = String(c.nativeApiCallStatus || 'NOT_REQUESTED').toUpperCase();
+    const delivery = c.pendingActionDeliveryState;
+    const inFlight =
+      c.operationInFlight === true ||
+      c.operationalStatus === 'APPLYING_PAUSE' ||
+      c.operationalStatus === 'PAUSE_REQUESTED' ||
+      c.operationalStatus === 'APPLYING_RESUME' ||
+      c.operationalStatus === 'RESUME_REQUESTED';
+
     const nativeConfirmedPaused = c.nativeEnforcement === 'CONFIRMED_PAUSED' || c.observedNativeState === 'PAUSED_VERIFIED';
     const nativeConfirmedActive = c.nativeEnforcement === 'CONFIRMED_ACTIVE' || c.observedNativeState === 'SHARING_ACTIVE';
+    const nativeFailed =
+      apiStatus === 'CALL_FAILED' ||
+      apiStatus === 'PERMISSION_DENIED' ||
+      apiStatus === 'UNAVAILABLE' ||
+      c.nativeEnforcement === 'CALL_FAILED' ||
+      c.enforcement === 'FAILED' ||
+      c.observedNativeState === 'NATIVE_NOT_PAUSED' ||
+      c.observedNativeState === 'PERMISSION_DENIED' ||
+      c.observedNativeState === 'FAILED';
 
     let badgeLabel = 'Unknown';
     let badgeTone = 'neutral';
@@ -314,39 +392,49 @@
     let nativeNote = '';
     let cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
     let needsAttention = false;
+    let suppressConflictingActions = false;
 
+    // 1. Operation in flight or inside its bounded verification window
+    if (inFlight) {
+      const pausing = c.operationalStatus === 'APPLYING_PAUSE' || c.operationalStatus === 'PAUSE_REQUESTED' || isPausedDesired;
+      badgeLabel = pausing ? 'Pausing…' : 'Resuming…';
+      badgeTone = 'warn';
+      reasonText = 'Waiting for bounded native confirmation';
+      nativeNote = 'Command in flight — duplicate and conflicting actions disabled';
+      cta = { op: 'none', label: badgeLabel, cls: 'secondary', disabled: true };
+      needsAttention = false;
+      suppressConflictingActions = true;
+      return { badgeLabel, badgeTone, reasonText, nativeNote, cta, online, needsAttention, isPausedDesired, suppressConflictingActions };
+    }
+
+    // 2. Effective hold remains (OR semantics across all 5 PauseReasons)
     if (isPausedDesired) {
       const reasonParts = reasons.map(reasonLabelText).filter(Boolean);
       reasonText = reasonParts.length ? reasonParts.join(' · ') : 'Pause requested';
 
-      if (c.operationalStatus === 'APPLYING_PAUSE' || c.operationalStatus === 'PAUSE_REQUESTED') {
-        badgeLabel = 'Applying pause';
-        badgeTone = 'warn';
-      } else if (hasQuota) {
+      if (hasQuota) {
         badgeLabel = online ? 'Limit reached' : 'Limit reached · Offline';
         badgeTone = 'off';
       } else if (hasSchedule && !hasManual && !hasAdmin) {
         badgeLabel = online ? 'Paused by schedule' : 'Scheduled pause · Offline';
         badgeTone = online ? 'warn' : 'neutral';
       } else if (online) {
-        badgeLabel = nativeConfirmedPaused ? 'Paused' : nativeFailed ? 'Pause unconfirmed' : 'Pause requested';
+        badgeLabel = nativeConfirmedPaused ? 'Paused' : nativeFailed ? 'Pause failed' : 'Paused';
         badgeTone = nativeFailed ? 'off' : 'warn';
       } else {
-        badgeLabel = hasSchedule ? 'Scheduled pause · Offline' : 'Manual pause requested · Offline';
+        badgeLabel = hasSchedule ? 'Scheduled pause · Offline' : 'Paused · Offline';
         badgeTone = 'neutral';
       }
 
       if (nativeConfirmedPaused) {
         nativeNote = 'Native check: confirmed paused';
       } else if (nativeFailed) {
-        nativeNote = 'Native check: platform reported active or call failed';
+        nativeNote = c.nativeStateNote || 'Native check: platform reported active or call failed';
         needsAttention = true;
       } else if (!online) {
         nativeNote = 'Native check: unconfirmed while offline';
-        needsAttention = true;
       } else {
-        nativeNote = 'Native check: awaiting confirmation';
-        needsAttention = true;
+        nativeNote = 'Native state unavailable';
       }
 
       if (hasQuota) {
@@ -359,61 +447,84 @@
         cta = { op: 'resume', label: 'Resume access', cls: 'green', disabled: false };
       }
     } else {
-      const pendingResume = c.offlineResumePending || c.pendingNativeAction === 'RESUME';
-      if (c.operationalStatus === 'APPLYING_RESUME' || c.operationalStatus === 'RESUME_REQUESTED') {
-        badgeLabel = online ? 'Resuming...' : 'Release requested · Offline';
+      // All remaining rows assume ALLOW (no effective hold).
+      const isDispatchedUnverified =
+        delivery === 'DISPATCHED_UNVERIFIED' ||
+        c.lastReleaseOutcome === 'APPLIED_UNVERIFIED' ||
+        c.releaseState === 'APPLIED_UNVERIFIED';
+      const isLegacyAmbiguous = delivery === 'LEGACY_AMBIGUOUS' || c.releaseState === 'LEGACY_AMBIGUOUS';
+      const hasGenuineUndeliveredOfflineRelease =
+        !online &&
+        !isDispatchedUnverified &&
+        !isLegacyAmbiguous &&
+        (c.offlineResumePending || c.pendingNativeAction === 'RESUME') &&
+        (delivery == null || delivery === 'NOT_DISPATCHED' || delivery === 'FAILED');
+
+      const callSucceededUnverified =
+        online &&
+        (apiStatus === 'CALL_SUCCEEDED' ||
+          isDispatchedUnverified ||
+          c.observedNativeState === 'CALL_SUCCEEDED_PAUSE_UNVERIFIED' ||
+          c.enforcement === 'APPLIED_UNVERIFIED');
+
+      if (hasGenuineUndeliveredOfflineRelease) {
+        // 3. Offline with genuine undelivered release
+        badgeLabel = 'Release pending · Offline';
         badgeTone = 'warn';
-      } else if (nativeConfirmedPaused) {
-        badgeLabel = 'Still paused on Samsung';
-        badgeTone = 'off';
-        reasonText = 'Desired: Allow · Samsung still reports paused';
+        reasonText = 'Saved release intent will reconcile on reconnect';
+        nativeNote = 'Offline with undelivered release intent';
+        cta = { op: 'allowReconnect', label: 'Retry release', cls: 'green', disabled: false };
         needsAttention = true;
-      } else if (!online) {
-        if (pendingResume) {
-          badgeLabel = 'Release unconfirmed';
-          badgeTone = 'warn';
-          reasonText = 'Desired: Allow · Pending confirmation on reconnect';
-          needsAttention = true;
-        } else {
-          badgeLabel = 'Offline';
-          badgeTone = 'neutral';
-          reasonText = 'No restriction saved';
-        }
-      } else if (nativeConfirmedActive) {
+      } else if (online && nativeConfirmedActive) {
+        // 4. Online, fresh trusted paused=false
         badgeLabel = 'Active';
         badgeTone = '';
         reasonText = 'Sharing active';
-      } else if (nativeFailed) {
-        badgeLabel = 'Platform check issue';
+        nativeNote = 'Native check: confirmed active';
+        cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
+      } else if (online && nativeConfirmedPaused) {
+        // 5. Online, fresh stable paused=true despite ALLOW
+        badgeLabel = 'Still paused on Samsung';
         badgeTone = 'off';
-        reasonText = 'Desired: Allow · Native call reported failure';
+        reasonText = 'Desired: Allow · Samsung still reports paused';
+        nativeNote = 'Native check: still paused on Samsung despite Allow policy';
+        cta = { op: 'resume', label: 'Retry release', cls: 'green', disabled: false };
         needsAttention = true;
-      } else if (pendingResume) {
-        badgeLabel = 'Release unconfirmed';
-        badgeTone = 'warn';
-        reasonText = 'Desired: Allow · Awaiting native confirmation';
+      } else if (nativeFailed) {
+        // 6. Definite invocation failure, bridge unavailable, or permission denied
+        const permDenied = apiStatus === 'PERMISSION_DENIED' || c.observedNativeState === 'PERMISSION_DENIED';
+        const svcUnavailable = apiStatus === 'UNAVAILABLE';
+        badgeLabel = permDenied ? 'Permission denied' : svcUnavailable ? 'Waiting for Shizuku' : 'Release failed';
+        badgeTone = 'off';
+        reasonText = c.nativeStateNote || 'Native call reported failure';
+        nativeNote = reasonText;
+        const canRetry = !permDenied && !svcUnavailable;
+        cta = canRetry
+          ? { op: online ? 'resume' : 'allowReconnect', label: 'Retry release', cls: 'green', disabled: false }
+          : { op: 'pause', label: 'Pause access', cls: 'danger', disabled: svcUnavailable };
         needsAttention = true;
-      } else {
-        badgeLabel = 'Active';
+      } else if (callSucceededUnverified) {
+        // 7. Online, call succeeded, no reliable bit or contradiction after bounded checks
+        badgeLabel = 'Allowed by policy';
         badgeTone = '';
         reasonText = 'Allowed by policy';
-      }
-
-      nativeNote = nativeConfirmedPaused
-        ? 'Native check: still paused on Samsung despite Allow policy'
-        : nativeConfirmedActive
-        ? 'Native check: confirmed active'
-        : nativeFailed
-        ? 'Native check: failed or contradicted'
-        : !online
-        ? (pendingResume ? 'Native release will verify on reconnect' : 'Device offline')
-        : pendingResume
-        ? 'Native check: release awaiting confirmation'
-        : 'Native check: unconfirmed';
-
-      if (nativeConfirmedPaused || pendingResume) {
-        cta = { op: online ? 'resume' : 'allowReconnect', label: 'Retry release', cls: 'green', disabled: false };
+        nativeNote = 'Native state unavailable';
+        cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
+        needsAttention = false;
+      } else if (isLegacyAmbiguous && online) {
+        // 7b. Ambiguous legacy flags (passive checks, no permanent warning)
+        badgeLabel = 'Allowed by policy';
+        badgeTone = '';
+        reasonText = 'Legacy release state · passive checks active';
+        nativeNote = 'Previous version left ambiguous release flags; no automatic unpause performed';
+        cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
+        needsAttention = false;
       } else {
+        // 8. Default ALLOW, no evidence of pause
+        badgeLabel = online ? 'Allowed by policy' : 'Offline';
+        badgeTone = online ? '' : 'neutral';
+        reasonText = online ? 'No active restriction' : 'Offline — no pending release';
+        nativeNote = online ? 'No pause evidence observed' : 'Device offline';
         cta = { op: 'pause', label: 'Pause access', cls: 'danger', disabled: false };
       }
     }
@@ -422,7 +533,7 @@
       reasonText += ` · Next change: ${c.nextScheduleTransition.display_label}`;
     }
 
-    return { badgeLabel, badgeTone, reasonText, nativeNote, cta, online, needsAttention, isPausedDesired };
+    return { badgeLabel, badgeTone, reasonText, nativeNote, cta, online, needsAttention, isPausedDesired, suppressConflictingActions };
   }
 
   function quotaCellHtml(c) {
@@ -450,20 +561,23 @@
     `;
   }
 
-  function moreMenuHtml(c) {
+  function moreMenuHtml(c, presOverride) {
     const hasMac = Boolean(c.mac);
+    const pres = presOverride || presentClientState(c);
+    const suppress = Boolean(pres.suppressConflictingActions);
     const detailHash = `#clients/${encodeURIComponent(c.mac)}`;
+    const disAttr = suppress ? 'disabled' : '';
     return `
       <div class="more-menu-wrap">
         <button class="button small secondary" type="button" data-more-toggle="${esc(c.mac)}" aria-haspopup="menu" aria-expanded="false" ${!hasMac ? 'disabled' : ''}>More ▾</button>
         <div class="more-dropdown" role="menu">
           <button type="button" data-jump="${esc(detailHash)}">Details &amp; diagnostics</button>
-          <button type="button" data-op="schedule" data-mac="${esc(c.mac)}">Access schedule</button>
-          <button type="button" data-op="credits" data-mac="${esc(c.mac)}">+ Add credits</button>
-          <button type="button" data-op="policy" data-mac="${esc(c.mac)}">Limits &amp; policy</button>
+          <button type="button" data-op="schedule" data-mac="${esc(c.mac)}" ${disAttr}>Access schedule</button>
+          <button type="button" data-op="credits" data-mac="${esc(c.mac)}" ${disAttr}>+ Add credits</button>
+          <button type="button" data-op="policy" data-mac="${esc(c.mac)}" ${disAttr}>Limits &amp; policy</button>
           <button type="button" data-op="rename" data-mac="${esc(c.mac)}">Rename device</button>
-          <button type="button" data-op="pause" data-mac="${esc(c.mac)}">Pause access</button>
-          <button type="button" data-op="resetUsage" data-mac="${esc(c.mac)}" class="danger-item">Reset cycle baseline</button>
+          <button type="button" data-op="pause" data-mac="${esc(c.mac)}" ${disAttr}>Pause access</button>
+          <button type="button" data-op="resetUsage" data-mac="${esc(c.mac)}" class="danger-item" ${disAttr}>Reset cycle baseline</button>
         </div>
       </div>
     `;
@@ -515,7 +629,7 @@
         </div>
         <div class="row">
           <span class="chip ${pres.badgeTone}">${esc(pres.badgeLabel)}</span>
-          <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}">${esc(pres.cta.label)}</button>
+          <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}" ${(!c.mac || pres.cta.disabled) ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
         </div>
       </div>
     `;
@@ -557,8 +671,8 @@
           <td>${quotaCellHtml(c)}</td>
           <td>
             <div class="client-actions">
-              <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}" ${!c.mac ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
-              ${moreMenuHtml(c)}
+              <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}" ${(!c.mac || pres.cta.disabled) ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
+              ${moreMenuHtml(c, pres)}
             </div>
           </td>
         </tr>
@@ -590,8 +704,8 @@
             <div><span>Next change</span><strong>${esc(c.nextScheduleTransition?.display_label || 'None')}</strong></div>
           </div>
           <div class="client-actions">
-            <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}" ${!c.mac ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
-            ${moreMenuHtml(c)}
+            <button class="button small ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(c.mac)}" ${(!c.mac || pres.cta.disabled) ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
+            ${moreMenuHtml(c, pres)}
           </div>
         </article>
       `;
@@ -701,22 +815,253 @@
     select.value = previous;
   }
 
+  function nowPerfMs() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  function formatHotspotProvLabel(prov, stale) {
+    const base =
+      prov === 'EXACT' ? 'Exact start time' :
+      prov === 'OBSERVED_FOR' ? 'Observed running for' :
+      prov === 'UNKNOWN' ? 'Unknown start time' :
+      'Unavailable';
+    return stale ? `${base} (stale)` : base;
+  }
+
+  function updateUptimeTicks() {
+    const devEl = $('hostDeviceUptime');
+    const hsEl = $('hostHotspotUptime');
+    const srvEl = $('hostServerUptime');
+    if (!devEl || !hsEl || !srvEl) return;
+    const elapsed = Math.max(0, nowPerfMs() - hostUptimeAnchor.perfMs);
+
+    devEl.textContent = hostUptimeAnchor.deviceMs != null
+      ? formatDurationMs(hostUptimeAnchor.deviceMs + elapsed)
+      : 'Unavailable';
+    const bootEl = $('hostDeviceBootApprox');
+    if (bootEl) {
+      bootEl.textContent = hostUptimeAnchor.deviceBootApproxMs
+        ? `Boot ~${new Date(Number(hostUptimeAnchor.deviceBootApproxMs)).toLocaleString()}`
+        : 'Boot: Unavailable';
+    }
+
+    hsEl.textContent = hostUptimeAnchor.hotspotMs != null
+      ? formatDurationMs(hostUptimeAnchor.hotspotMs + (hostUptimeAnchor.hotspotStale ? 0 : elapsed))
+      : 'Unavailable';
+    const hsProvEl = $('hostHotspotUptimeProv');
+    if (hsProvEl) {
+      hsProvEl.textContent = formatHotspotProvLabel(hostUptimeAnchor.hotspotProv, hostUptimeAnchor.hotspotStale);
+    }
+
+    srvEl.textContent = hostUptimeAnchor.serverMs != null
+      ? formatDurationMs(hostUptimeAnchor.serverMs + (hostUptimeAnchor.serverRunning ? elapsed : 0))
+      : 'Unavailable';
+    const srvProvEl = $('hostServerUptimeProv');
+    if (srvProvEl) {
+      srvProvEl.textContent = hostUptimeAnchor.serverRunning ? 'Current listener instance' : 'Listener stopped';
+    }
+  }
+
   function renderHostDeviceCard(hd) {
     const data = hd || hostDeviceData || status?.host_device;
+    const srv = status?.rest_server;
+    const conn = status?.connectivity;
+    const alerts = Array.isArray(status?.host_alerts) ? status.host_alerts : [];
+
+    // Anchor monotonic display timers on snapshot refresh
+    hostUptimeAnchor = {
+      perfMs: nowPerfMs(),
+      deviceMs: typeof data?.device_uptime_ms === 'number' ? data.device_uptime_ms : null,
+      deviceBootApproxMs: typeof data?.device_boot_approx_ms === 'number' ? data.device_boot_approx_ms : null,
+      hotspotMs: typeof status?.hotspot_uptime_ms === 'number' ? status.hotspot_uptime_ms : null,
+      hotspotProv: status?.hotspot_uptime_provenance || (status?.hotspot_state === 'RUNNING' ? 'UNKNOWN' : 'UNAVAILABLE'),
+      hotspotStale: Boolean(status?.hotspot_uptime_stale),
+      serverMs: typeof srv?.uptime_ms === 'number' ? srv.uptime_ms : null,
+      serverRunning: srv?.status === 'RUNNING',
+    };
+    updateUptimeTicks();
+
+    const alertBox = $('hostAlertsContainer');
+    if (alertBox) {
+      if (!alerts.length) {
+        alertBox.style.display = 'none';
+        alertBox.innerHTML = '';
+      } else {
+        alertBox.style.display = 'flex';
+        alertBox.innerHTML = alerts.map((a) => {
+          const sev = a.severity === 'err' ? 'err' : 'warn';
+          return `<div class="host-alert-item ${sev}"><strong>${esc(a.title || a.code)}</strong><span>${esc(a.message || '')}</span></div>`;
+        }).join('');
+      }
+    }
+
     if (!data) {
       $('hostBatteryPct').textContent = '—';
       $('hostChargingState').textContent = '—';
       $('hostBatteryTemp').textContent = 'Unavailable';
+      $('hostThermalStatus').textContent = 'Unavailable';
+      $('hostPowerSave').textContent = 'Unavailable';
+      $('hostInteractive').textContent = 'Unavailable';
+      $('hostModel').textContent = 'Unavailable';
+      $('hostOs').textContent = 'Unavailable';
+      $('hostRam').textContent = 'Unavailable';
+      $('hostStorage').textContent = 'Unavailable';
       $('hostDeviceNote').textContent = 'Waiting for host device telemetry...';
-      return;
+    } else {
+      const pct = data.battery_percent_label;
+      const chg = data.charging_state;
+      const temp = data.battery_temperature_label;
+      $('hostBatteryPct').textContent = (!pct || pct === 'Unknown') ? 'Unavailable' : pct;
+      $('hostChargingState').textContent = (!chg || chg === 'Unknown') ? 'Unavailable' : `${chg}${data.plugged_source && data.plugged_source !== 'Unknown' ? ` (${data.plugged_source})` : ''}`;
+      $('hostBatteryTemp').textContent = (!temp || temp === 'Unknown') ? 'Unavailable' : temp;
+      $('hostThermalStatus').textContent = data.thermal_status_label || 'Unavailable';
+      $('hostPowerSave').textContent = typeof data.power_save_mode === 'boolean' ? (data.power_save_mode ? 'On' : 'Off') : 'Unavailable';
+      $('hostInteractive').textContent = typeof data.interactive_state === 'boolean' ? (data.interactive_state ? 'Screen active' : 'Idle / screen off') : 'Unavailable';
+
+      const hw = [data.manufacturer, data.model].filter(Boolean).join(' ');
+      $('hostModel').textContent = hw || 'Unavailable';
+      const osParts = [];
+      if (data.android_release) osParts.push(`Android ${data.android_release}`);
+      if (data.android_api != null) osParts.push(`API ${data.android_api}`);
+      if (data.one_ui_version) osParts.push(`One UI ${data.one_ui_version}`);
+      $('hostOs').textContent = osParts.length ? osParts.join(' · ') : 'Unavailable';
+      $('hostRam').textContent = fmtBytesPair(data.ram_available_bytes, data.ram_total_bytes);
+      $('hostStorage').textContent = fmtBytesPair(data.storage_available_bytes, data.storage_total_bytes);
+      $('hostDeviceNote').textContent = data.note || 'Host telemetry read from Android system APIs without invasive permissions.';
     }
-    const pct = data.battery_percent_label;
-    const chg = data.charging_state;
-    const temp = data.battery_temperature_label;
-    $('hostBatteryPct').textContent = (!pct || pct === 'Unknown') ? 'Unavailable' : pct;
-    $('hostChargingState').textContent = (!chg || chg === 'Unknown') ? 'Unavailable' : chg;
-    $('hostBatteryTemp').textContent = (!temp || temp === 'Unknown') ? 'Unavailable' : temp;
-    $('hostDeviceNote').textContent = data.note || 'Battery telemetry read via BatteryManager without invasive permissions.';
+
+    // Connectivity & live traffic
+    const upstreamLabel = conn?.upstream_label || (status?.upstream_mode ? niceUp(status.upstream_mode) : 'Unknown');
+    $('hostUpstream').textContent = upstreamLabel;
+    if (conn?.last_upstream_change_at_ms) {
+      $('hostUpstreamChange').textContent = `${conn.last_upstream_change_from || '?'} → ${conn.last_upstream_change_to || '?'} (${new Date(Number(conn.last_upstream_change_at_ms)).toLocaleTimeString()})`;
+    } else {
+      $('hostUpstreamChange').textContent = 'None recorded';
+    }
+    $('hostInterface').textContent = conn?.downstream_interface || status?.hotspot_interface || 'Unavailable';
+    const maxC = conn?.max_clients != null ? ` / max ${conn.max_clients}` : '';
+    const connCount = conn?.connected_clients ?? status?.clients_summary?.connected_count;
+    $('hostClientsCount').textContent = connCount != null ? `${connCount}${maxC}` : '—';
+    $('hostBand').textContent = conn?.band_summary || 'Unknown';
+    const tsIp = conn?.tailscale_ip || srv?.tailscale_ip;
+    $('hostTailscale').textContent = tsIp ? `Active (${tsIp})` : (conn?.tailscale_status || srv?.tailscale_status_note || 'Not detected');
+
+    const lt = conn?.live_traffic;
+    if (!lt || lt.status === 'UNAVAILABLE') {
+      $('hostLiveTraffic').textContent = 'Unavailable';
+    } else if (lt.status === 'REBASELINED') {
+      $('hostLiveTraffic').textContent = 'Rebaselining...';
+    } else if (lt.status === 'LIVE') {
+      $('hostLiveTraffic').textContent = `↓ ${fmtRate(lt.rx_bytes_per_sec)} · ↑ ${fmtRate(lt.tx_bytes_per_sec)}`;
+    } else if (lt.status === 'TOTAL_ONLY') {
+      $('hostLiveTraffic').textContent = `${fmtRate(lt.total_bytes_per_sec)} (total)`;
+    } else {
+      $('hostLiveTraffic').textContent = lt.status;
+    }
+
+    // Server health
+    $('hostServerStatus').textContent = srv ? `${srv.status || '—'}${srv.bound_port ? ` :${srv.bound_port}` : ''}` : '—';
+    $('hostAppVersion').textContent = status?.app_version ? `v${status.app_version}` : '—';
+    const sh = status?.shizuku;
+    $('hostShizukuReady').textContent = sh
+      ? `${sh.user_service_bound ? 'Connected' : (sh.status || 'Disconnected')}${sh.execution_uid != null ? ` (UID ${sh.execution_uid})` : ''}`
+      : '—';
+    $('hostSessionsCount').textContent = srv?.browser_sessions_count != null ? String(srv.browser_sessions_count) : '—';
+    const snapAge = status?.last_snapshot_age_ms;
+    $('hostSnapshotAge').textContent = typeof snapAge === 'number' ? `${formatDurationMs(snapAge)} ago` : 'Unavailable';
+    const apiToday = srv?.api_today;
+    if (apiToday) {
+      const errStr = (apiToday.errors_4xx || apiToday.errors_5xx)
+        ? ` (${apiToday.errors_4xx || 0} 4xx / ${apiToday.errors_5xx || 0} 5xx)`
+        : '';
+      const partStr = apiToday.partial_coverage ? ' · partial' : '';
+      $('hostApiToday').textContent = `${apiToday.requests ?? 0}${errStr}${partStr}`;
+    } else {
+      $('hostApiToday').textContent = '0';
+    }
+    $('hostApiLifetime').textContent = srv?.total_requests != null ? String(srv.total_requests) : '0';
+  }
+
+  function buildHostHistorySvg(samples) {
+    const valid = samples.filter((s) => s.battery_percent != null || s.battery_temperature_celsius != null);
+    if (!valid.length) {
+      return '<div class="empty">No 5-minute history samples collected yet. Leave the app running to record trends.</div>';
+    }
+    const w = 640;
+    const h = 130;
+    const padL = 36;
+    const padR = 36;
+    const padT = 12;
+    const padB = 22;
+    const minT = Math.min(...samples.map((s) => Number(s.bucket_start_ms) || 0));
+    const maxT = Math.max(...samples.map((s) => Number(s.bucket_start_ms) || 0));
+    const spanT = Math.max(300000, maxT - minT);
+    const xOf = (ts) => padL + ((ts - minT) / spanT) * (w - padL - padR);
+    const yPct = (p) => padT + ((100 - Math.max(0, Math.min(100, p))) / 100) * (h - padT - padB);
+    const yTmp = (c) => padT + ((60 - Math.max(0, Math.min(60, c))) / 60) * (h - padT - padB);
+
+    const buildSegmentedPath = (getter, yFn) => {
+      let d = '';
+      let prevTs = null;
+      for (const s of samples) {
+        const val = getter(s);
+        const ts = Number(s.bucket_start_ms) || 0;
+        if (val == null || !Number.isFinite(Number(val))) {
+          prevTs = null;
+          continue;
+        }
+        const x = xOf(ts).toFixed(1);
+        const y = yFn(Number(val)).toFixed(1);
+        // Preserve gaps larger than 10 minutes without inventing lines across missing intervals
+        if (prevTs == null || ts - prevTs > 600000) {
+          d += `M${x},${y} `;
+        } else {
+          d += `L${x},${y} `;
+        }
+        prevTs = ts;
+      }
+      return d.trim();
+    };
+
+    const pctPath = buildSegmentedPath((s) => s.battery_percent, yPct);
+    const tmpPath = buildSegmentedPath((s) => s.battery_temperature_celsius, yTmp);
+    const last = valid[valid.length - 1];
+    const summaryText = `${valid.length} bucket(s) · Latest: ${last.battery_percent != null ? `${last.battery_percent}%` : '—'}${last.battery_temperature_celsius != null ? ` / ${Number(last.battery_temperature_celsius).toFixed(1)}°C` : ''}`;
+
+    return `
+      <div class="note" style="margin-bottom:6px;">${esc(summaryText)} · Gaps > 10m are left blank.</div>
+      <svg class="host-history-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="24-hour battery percent and temperature history chart">
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${h - padB}" stroke="currentColor" stroke-opacity="0.25"/>
+        <line x1="${padL}" y1="${h - padB}" x2="${w - padR}" y2="${h - padB}" stroke="currentColor" stroke-opacity="0.25"/>
+        <text x="4" y="${padT + 8}" font-size="10" fill="currentColor" opacity="0.65">100%</text>
+        <text x="10" y="${h - padB}" font-size="10" fill="currentColor" opacity="0.65">0%</text>
+        <text x="${w - padR + 4}" y="${padT + 8}" font-size="10" fill="currentColor" opacity="0.65">60°C</text>
+        <text x="${w - padR + 4}" y="${h - padB}" font-size="10" fill="currentColor" opacity="0.65">0°C</text>
+        ${pctPath ? `<path d="${pctPath}" fill="none" stroke="#4f8cff" stroke-width="2" />` : ''}
+        ${tmpPath ? `<path d="${tmpPath}" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4 3" />` : ''}
+      </svg>
+      <div class="note">Blue solid: Battery % · Amber dashed: Battery °C</div>
+    `;
+  }
+
+  async function loadHostHistory() {
+    if (!csrfToken || hostHistoryLoading) return;
+    const body = $('hostHistoryBody');
+    if (!body) return;
+    hostHistoryLoading = true;
+    body.textContent = 'Loading 24-hour history...';
+    try {
+      const res = await api('/server/host-device/history');
+      const samples = Array.isArray(res?.history?.samples) ? res.history.samples : [];
+      hostHistoryLoaded = true;
+      body.innerHTML = buildHostHistorySvg(samples);
+    } catch (e) {
+      body.innerHTML = `<div class="note">Failed to load history: ${esc(e.message)}</div>`;
+    } finally {
+      hostHistoryLoading = false;
+    }
   }
 
   function render() {
@@ -1330,8 +1675,8 @@
           </div>
 
           <div class="detail-cta-group">
-            <button class="button ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(mac)}">${esc(pres.cta.label)}</button>
-            ${c ? moreMenuHtml(c) : `<button class="button secondary" type="button" data-op="rename" data-mac="${esc(mac)}">Rename</button>`}
+            <button class="button ${pres.cta.cls}" type="button" data-op="${esc(pres.cta.op)}" data-mac="${esc(mac)}" ${pres.cta.disabled ? 'disabled' : ''}>${esc(pres.cta.label)}</button>
+            ${c ? moreMenuHtml(c, pres) : `<button class="button secondary" type="button" data-op="rename" data-mac="${esc(mac)}">Rename</button>`}
           </div>
         </div>
 
@@ -1563,13 +1908,21 @@
     }
   }
 
-  async function loadHostDevice({ notify = false } = {}) {
+  async function loadHostDevice({ notify = false, force = false } = {}) {
     if (!csrfToken) return;
-    try {
-      const res = await api('/server/host-device');
-      hostDeviceData = res?.host_device || null;
+    if (!force && status?.host_device) {
+      hostDeviceData = status.host_device;
       renderHostDeviceCard(hostDeviceData);
-      if (notify) toast('Host battery telemetry updated.');
+      return;
+    }
+    try {
+      const res = await api(force ? '/server/host-device?refresh=1' : '/server/host-device');
+      hostDeviceData = res?.host_device || null;
+      if (status && Array.isArray(res?.host_alerts)) {
+        status.host_alerts = res.host_alerts;
+      }
+      renderHostDeviceCard(hostDeviceData);
+      if (notify) toast('Host telemetry updated.');
     } catch (e) {
       if (notify) toast(e.message, true);
     }
@@ -1645,9 +1998,12 @@
     $('dnsTransportAndCheck').textContent = `${st?.upstream_mode || status?.upstream_mode || '—'} · ${checkedWhen}`;
     const savedRules = domainRulesList.length;
     const enabledRules = domainRulesList.filter((r) => r.enabled).length;
-    const enfInactive = !enf?.active;
+    const enfActive = normalizeEnforcementActive(enf);
+    const enfInactive = !enfActive;
     const dnsCustomConfigured = dns && dns.preset && dns.preset !== 'SYSTEM';
-    const stateLabel = enfInactive && (enabledRules > 0 || dnsCustomConfigured)
+    const stateLabel = enf?.rollback_pending
+      ? 'Rollback pending'
+      : enfInactive && (enabledRules > 0 || dnsCustomConfigured)
       ? 'Saved — not enforced'
       : (enf?.state_label || 'Not enforced');
     $('dnsStateBadge').textContent = stateLabel;
@@ -1666,11 +2022,16 @@
 
     const cap = st?.capability_probe;
     if (cap && cap.probed_at_ms > 0) {
+      const missingStr = cap.missing_prerequisite ? ` Missing: ${cap.missing_prerequisite}` : '';
       $('dnsCapabilityBox').textContent =
         `Probe (UID ${cap.execution_uid}): Samsung Native DNS=${Boolean(cap.samsung_native_dns_supported)}, ` +
-        `TestNetwork=${Boolean(cap.test_network_supported)}, Upstream=${cap.upstream_mode}, ` +
+        `TestNetwork=${Boolean(cap.test_network_supported)}, ` +
+        `ReceiveTethered=${Boolean(cap.can_receive_tethered_queries)}, ` +
+        `ForwardAllowed=${Boolean(cap.can_forward_allowed_queries)}, ` +
+        `AttributeClients=${Boolean(cap.can_attribute_clients)}, ` +
+        `Upstream=${cap.upstream_mode}, ` +
         `Tailscale=${Boolean(cap.tailscale_active)} (${(cap.tailscale_interfaces || []).join(',') || 'none'}). ` +
-        `${cap.summary}`;
+        `${cap.summary}${missingStr}`;
     }
   }
 
@@ -1681,14 +2042,18 @@
     const enabledCount = rules.filter((r) => r.enabled).length;
     const globalEnabled = Boolean(st?.global_blocking_enabled ?? status?.domain_summary?.global_blocking_enabled);
     const enf = st?.enforcement_status || status?.domain_summary?.enforcement_status;
-    const trafficActive = Boolean(enf?.active);
+    const trafficActive = normalizeEnforcementActive(enf);
     const verifiedClient = enf?.tested_client_label || 'None recorded';
 
     $('domainGlobalSwitch').checked = globalEnabled;
     $('domainRulesCountSub').textContent = `${enabledCount} enabled of ${rules.length} rule(s) · Global switch: ${globalEnabled ? 'On' : 'Off'}`;
     $('domainRuleCountBadge').textContent = String(rules.length);
 
-    const chipLabel = !trafficActive && enabledCount > 0 ? 'Saved — not enforced' : (enf?.state_label || 'Not enforced');
+    const chipLabel = enf?.rollback_pending
+      ? 'Rollback pending'
+      : !trafficActive && enabledCount > 0
+      ? 'Saved — not enforced'
+      : (enf?.state_label || 'Not enforced');
     $('domainEnforcementChip').textContent = chipLabel;
     $('domainEnforcementChip').className = `chip ${enfBadgeClass(enf?.state)}`;
     $('domainEnforcementDetail').textContent =
@@ -2089,6 +2454,7 @@
     }
 
     busy = true;
+    const mySeq = ++pollSeq;
     $('refreshBtn').disabled = true;
     try {
       const [st, cl, ev] = await Promise.allSettled([
@@ -2096,6 +2462,9 @@
         api('/clients'),
         api('/events'),
       ]);
+      if (mySeq !== pollSeq) {
+        return; // Discard stale poll superseded by a newer mutation or refresh
+      }
 
       const unauthErr = [st, cl, ev].find(
         (res) => res.status === 'rejected' && res.reason?.httpStatus === 401
@@ -2143,7 +2512,12 @@
         await loadClientDetail(currentRoute.mac);
       } else if (currentRoute.view === 'about' || currentRoute.view === 'server') {
         await loadAbout();
-        if (currentRoute.view === 'server') await loadHostDevice();
+        if (currentRoute.view === 'server') {
+          await loadHostDevice({ force: false });
+          if ($('hostHistoryDetails')?.open) {
+            await loadHostHistory();
+          }
+        }
       } else if (currentRoute.view === 'dns' || currentRoute.view === 'domains') {
         await loadDnsStatus({ syncInputs: dnsStatusData == null });
         if (currentRoute.view === 'domains') await loadDomainEvents();
@@ -2622,6 +2996,7 @@
         idempotencyOp: subpath.replace('/', '_'),
       });
       modalClose();
+      pollSeq++;
       toast(`Completed: ${result.reason || result.enforcement_status || result.desired_state || 'ok'}`);
       await refresh();
     } catch (e) {
@@ -2789,8 +3164,9 @@
       $('confirmModal').disabled = true;
       const result = await api(path, { method, body, idempotencyOp: op });
       modalClose();
+      pollSeq++;
       if (result._httpStatus === 202) {
-        toast(result.reason || 'Policy saved; awaiting native confirmation when client is online.');
+        toast(result.reason || 'Allowed by policy — native state unavailable.');
       } else {
         toast(result.reason || `Updated: ${result.enforcement_status || result.desired_access || 'ok'}`);
       }
@@ -3104,7 +3480,12 @@
   $('reportsRefreshBtn').addEventListener('click', () => loadReports({ notify: true }));
   $('aboutRefreshBtn').addEventListener('click', () => loadAbout({ notify: true }));
   $('serverAboutRefreshBtn').addEventListener('click', () => loadAbout({ notify: true }));
-  $('hostDeviceRefreshBtn').addEventListener('click', () => loadHostDevice({ notify: true }));
+  $('hostDeviceRefreshBtn').addEventListener('click', () => loadHostDevice({ notify: true, force: true }));
+  $('hostHistoryDetails')?.addEventListener('toggle', (e) => {
+    if (e.target.open) {
+      loadHostHistory();
+    }
+  });
   $('dnsRefreshBtn').addEventListener('click', () => loadDnsStatus({ syncInputs: true, notify: true }));
   $('domainsRefreshBtn').addEventListener('click', () => {
     loadDnsStatus({ syncInputs: false, notify: true });
@@ -3271,6 +3652,32 @@
       refresh();
     }
   }, 10000);
+
+  // Local 1-second uptime display ticker (zero network requests, paused when hidden or off Server view)
+  setInterval(() => {
+    if (!document.hidden && currentRoute.view === 'server') {
+      updateUptimeTicks();
+    }
+  }, 1000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && currentRoute.view === 'server') {
+      updateUptimeTicks();
+    }
+  });
+
+  if (typeof globalThis !== 'undefined' && globalThis.__GHM_ENABLE_TEST_EXPORTS__) {
+    globalThis.__GHM_TEST__ = {
+      normClient,
+      presentClientState,
+      moreMenuHtml,
+      renderHomeClientRow,
+      normalizeEnforcementActive,
+      formatDurationMs,
+      fmtBytesPair,
+      fmtRate,
+    };
+  }
 
   if (!window.location.hash) {
     window.history.replaceState(null, '', '#home');
